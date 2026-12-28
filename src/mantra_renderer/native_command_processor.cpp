@@ -91,9 +91,8 @@ std::filesystem::path BeginTraceFile(uint64_t frame) {
   }
   const std::time_t now = std::time(nullptr);
   char when[32] = "trace";
-  if (const std::tm* tm = std::localtime(&now)) {
-    std::strftime(when, sizeof(when), "%Y-%m-%d_%H-%M-%S", tm);
-  }
+  const std::tm tm = asura::platform::LocalTime(now);
+  std::strftime(when, sizeof(when), "%Y-%m-%d_%H-%M-%S", &tm);
   const fs::path path = dir / fmt::format("{}_frame{}.log", when, frame);
   std::lock_guard<std::mutex> lock(g_trace_file_mutex);
   if (g_trace_file) std::fclose(g_trace_file);

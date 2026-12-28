@@ -1,0 +1,26 @@
+For mihawk-99/PS5_Mesa (MIT), 1ba9874f.
+Modified December 2026 by BlueXan: keeps the 120 Hz mode on displays with VRR.
+
+--- a/src/vulkan/wsi/wsi_common_videoout.c
++++ b/src/vulkan/wsi/wsi_common_videoout.c
+@@ -73,6 +73,9 @@
+ /* A period above this after the high-frame-rate mode was taken: the display
+  * went on refreshing at 60 Hz, as a tester's did (PS5_Vulkan, R31). */
+ #define VIDEOOUT_HIGH_REFRESH_LIMIT_NS UINT64_C(12500000)
++/* A period from here on is slower than 60 Hz: with VRR on, the display waits
++ * at its lowest rate (20.87 ms, 48 Hz) while nothing is flipped. */
++#define VIDEOOUT_VRR_IDLE_NS UINT64_C(18000000)
+ #define VIDEOOUT_PERIOD_INTERVALS 6
+ /* param.json's attribute3 bit for 120 Hz output. PS5_Vulkan R31/R92 declared it with 0x80000
+  * (a 120 Hz mode that requires VRR), which turns the system's VRR off; retail titles with VRR
+@@ -390,7 +393,9 @@
+       if (out->high_frame_rate) {
+          /* A period of 0 is a failed wait: never taken for 119.88 Hz */
+          const uint64_t period = videoout_vblank_period_ns(out->handle);
+-         if (period == 0 || period > VIDEOOUT_HIGH_REFRESH_LIMIT_NS) {
++         if (period >= VIDEOOUT_VRR_IDLE_NS)
++            fprintf(stderr, "wsi/videoout: 119.88 Hz with VRR (a vblank every %.3f ms at rest)\n", (double)period / 1e6);
++         else if (period == 0 || period > VIDEOOUT_HIGH_REFRESH_LIMIT_NS) {
+             sceVideoOutConfigureOutput(out->handle, PS5_VIDEO_OUT_MODE_RESTORE, NULL, NULL, NULL);
+             out->high_frame_rate = false;
+             if (period == 0)

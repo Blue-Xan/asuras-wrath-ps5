@@ -4,8 +4,10 @@
 #include "cutscene_bars.h"
 #include "script_frame_scale.h"
 
+#include <algorithm>
 #include <atomic>
 #include <chrono>
+#include <cmath>
 #include <cstdint>
 #include <cstring>
 #include <thread>
@@ -25,9 +27,27 @@ constexpr uint32_t kGEngine = 0x83295F20;            // UEngine* GEngine
 constexpr uint32_t kGetMaxTickRateSlot = 308;        // vtable byte offset
 
 std::atomic<int> g_cap{30};
+std::atomic<double> g_display_rate{0.0};
 std::atomic<PPCFunc*> g_original{nullptr};
 std::thread g_installer;
 std::atomic<bool> g_stop{false};
+
+// Waits for the next frame of a fixed schedule: sleeps most of the time and
+// spins for the rest, as a late wake-up misses a refresh of the display.
+void WaitForNextFrame(double rate) {
+  using Clock = std::chrono::steady_clock;
+  constexpr auto kSpin = std::chrono::microseconds(1500);
+  static Clock::time_point next;
+  const auto period = std::chrono::duration_cast<Clock::duration>(std::chrono::duration<double>(1.0 / rate));
+  const Clock::time_point now = Clock::now();
+  next += period;
+  if (next < now || next > now + 2 * period) {
+    next = now;
+    return;
+  }
+  if (next - now > kSpin) std::this_thread::sleep_until(next - kSpin);
+  while (Clock::now() < next) std::this_thread::yield();
+}
 
 // FLOAT GetMaxTickRate(FLOAT DeltaTime, ...): the rate the loop waits for, 0
 // = don't wait. The original smooths the frame rate between the config's
@@ -48,6 +68,11 @@ void GetMaxTickRateHook(PPCContext& ctx, uint8_t* base) {
   if (PPCFunc* original = g_original.load()) original(ctx, base);
   const double asked = ctx.f1.f64;
   if (cap != 30 && asked > 0.0) ctx.f1.f64 = cap > 0 ? double(cap) : 0.0;
+  if (const double display_rate = g_display_rate.load(std::memory_order_relaxed);
+      display_rate > 0.0 && cap > 0 && asked > 0.0) {
+    WaitForNextFrame(display_rate / std::max(1.0, std::round(display_rate / cap)));
+    ctx.f1.f64 = 0.0;
+  }
   // What the game asks for and what it gets, on a change (at most every 2 s).
   static Clock::time_point last_log;
   static int last_asked = -1, last_used = -1;
@@ -76,6 +101,8 @@ void SetFrameRateCap(int fps) {
     REXLOG_INFO("Frame rate limit: {}", cap ? std::to_string(cap) + " fps" : "unlimited");
   }
 }
+
+void SetDisplayRate(double hz) { g_display_rate = hz; }
 
 void StartFrameRateHook(rex::Runtime* runtime) {
   if (!runtime || g_installer.joinable()) return;

@@ -1,0 +1,3 @@
+ps5/** text=auto eol=lf
+ps5/patches/*.patch -text
+*.bin binary

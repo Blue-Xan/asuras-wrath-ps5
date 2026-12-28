@@ -30,6 +30,8 @@
 // (the launcher's native_video).
 #include "bink_native.h"
 
+#include "platform/platform.h"
+
 #include <algorithm>
 #include <atomic>
 #include <chrono>
@@ -44,12 +46,6 @@
 #include <string_view>
 #include <unordered_map>
 #include <vector>
-
-#if defined(_WIN32)
-#include <windows.h>
-#else
-#include <dlfcn.h>
-#endif
 
 #include <rex/logging.h>
 #include <rex/ppc/context.h>
@@ -137,8 +133,10 @@ struct Decoder {
 
   bool Open(uint32_t w, uint32_t h, uint32_t video_flags) {
     width = w, height = h, flags = video_flags;
+#if !REX_PLATFORM_PS5
     static std::once_flag log_once;
     std::call_once(log_once, [] { av_log_set_callback(FfmpegLog); });
+#endif
     codec = avcodec_alloc_context3(&ff_bink_decoder);
     packet = av_packet_alloc();
     frame = av_frame_alloc();
@@ -406,13 +404,8 @@ void MeasureBars(uint8_t* base, uint32_t buffers, uint32_t frame) {
   using SetMovie = void (*)(int, int, double);
   static SetMovie set = nullptr;
   if (!set) {
-#if defined(_WIN32)
-    HMODULE module = GetModuleHandleA("rexgpu-mantra.dll");
-    if (module) set = reinterpret_cast<SetMovie>(GetProcAddress(module, "mantra_set_movie"));
-#else
-    void* module = dlopen("librexgpu-mantra.so", RTLD_NOW | RTLD_NOLOAD);
-    if (module) set = reinterpret_cast<SetMovie>(dlsym(module, "mantra_set_movie"));
-#endif
+    set = reinterpret_cast<SetMovie>(
+        platform::LoadedLibrarySymbol("rexgpu-mantra", "mantra_set_movie"));
     if (!set) return;
   }
   static double logged = -1.0;

@@ -16,6 +16,10 @@ namespace asura::game {
 // 30 = the game's own limit, 0 = unlimited. Takes effect on the next frame.
 void SetFrameRateCap(int fps);
 
+// The display's refresh rate, when it is known and fixed: frames then follow
+// it exactly instead of the game's own timer. 0 = the game's timer.
+void SetDisplayRate(double hz);
+
 // Waits (on a thread of its own) for the engine, then installs the wrapper.
 void StartFrameRateHook(rex::Runtime* runtime);
 void StopFrameRateHook();

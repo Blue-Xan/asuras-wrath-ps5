@@ -90,3 +90,14 @@ android/local.properties
 *.apk
 # local build settings (Discord application id, see CMakeLists.txt)
 .env
+
+!ps5/patches/*.patch
+!ps5/shell/models/*.bin
+/extracted
+*.mshc
+*.pkg
+*.elf
+*.zip
+env.txt
+.asura-patched
+__pycache__/

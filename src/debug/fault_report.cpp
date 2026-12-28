@@ -31,6 +31,9 @@
 #else
 #include <dlfcn.h>
 #include <pthread.h>
+#if REX_PLATFORM_PS5
+#include <pthread_np.h>
+#endif
 #endif
 
 namespace asura::debug {
@@ -52,7 +55,8 @@ constexpr int kStopAfter = 500;    // the same fault this many times in a row = 
 
 // "libasura_wrath.so+0x1234 (symbol+0x10)", or the bare address.
 std::string Where(uint64_t pc) {
-#if !defined(_WIN32)
+#if REX_PLATFORM_PS5
+#elif !defined(_WIN32)
   Dl_info info{};
   if (dladdr(reinterpret_cast<void*>(pc), &info) && info.dli_fname) {
     std::string name = info.dli_fname;
@@ -93,7 +97,15 @@ std::string Where(uint64_t pc) {
 void LogCallers(const rex::arch::Exception& ex) {
 #if !defined(_WIN32)
   pthread_attr_t attr;
+#if REX_PLATFORM_PS5
+  if (pthread_attr_init(&attr) != 0) return;
+  if (pthread_attr_get_np(pthread_self(), &attr) != 0) {
+    pthread_attr_destroy(&attr);
+    return;
+  }
+#else
   if (pthread_getattr_np(pthread_self(), &attr) != 0) return;
+#endif
   void* stack = nullptr;
   size_t size = 0;
   pthread_attr_getstack(&attr, &stack, &size);

@@ -65,7 +65,15 @@ foreach(_spec
   list(APPEND MANTRA_SHADER_INCS "${_out}")
 endforeach()
 
-add_library(rexgpu-mantra SHARED
+if(PS5)
+  set(MANTRA_LIBRARY_TYPE STATIC)
+  set(MANTRA_PLATFORM_SOURCES)
+else()
+  set(MANTRA_LIBRARY_TYPE SHARED)
+  set(MANTRA_PLATFORM_SOURCES ${ASURA_PLATFORM_SOURCES})
+endif()
+
+add_library(rexgpu-mantra ${MANTRA_LIBRARY_TYPE}
     plugin_main.cpp
     native_graphics_system.cpp
     native_command_processor.cpp
@@ -88,7 +96,7 @@ add_library(rexgpu-mantra SHARED
     memexport.cpp
     movie_frame.cpp
     hud_layout.cpp
-    ${ASURA_PLATFORM_SOURCES}  # the cache folder
+    ${MANTRA_PLATFORM_SOURCES}  # the cache folder
     ${MANTRA_SHADER_INCS}
     ${MANTRA_BASE_SOURCES}
 )
