@@ -1,0 +1,7 @@
+version=1.1.0
+address=https://github.com/Blue-Xan/asuras-wrath-ps5/releases/download/v1.1.0/PPSA43817.zip
+size=202472331
+sha256=dda68b91c3f871448e7066efa9b762b061eeeabc7970fb3d2a8396333e10b9cc
+note_0=Updates from inside the app
+note_1=Save backup works on the console
+note_2=A stopped install frees its space again
