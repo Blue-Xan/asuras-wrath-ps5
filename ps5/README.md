@@ -80,6 +80,7 @@ On Arch Linux (WSL works), as root:
 - [holdmysocks](https://github.com/holdmysocks/mcla-recomp): the first ReXGlue port to PlayStation 5, whose sound, controller, build and engine changes this port uses
 - [ReXGlue](https://github.com/rexglue/rexglue-sdk), [Xenia](https://github.com/xenia-project/xenia), [hedge-dev](https://github.com/hedge-dev) and rexdex
 - [ps5-payload-dev](https://github.com/ps5-payload-dev/sdk), EchoStretch, sleirsgoevy, drakmor, phantomptr and BlackBearReloaded
+- Claude by Anthropic, which helped write and test the port
 - Everyone else is on the credits page in the app
 
 ## Licence

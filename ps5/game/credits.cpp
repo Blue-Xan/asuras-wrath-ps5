@@ -7,6 +7,7 @@ std::vector<recomp::shell::Credit> Credits() {
   return {
       {"This version", ""},
       {"BlueXan", "PlayStation 5 port, start screen and installer"},
+      {"Claude by Anthropic", "Helped write and test the port"},
 
       {"The game", ""},
       {"CyberConnect2", "Made Asura's Wrath"},
