@@ -6,6 +6,7 @@
 #include "game_settings.h"
 #include "install_assistant.h"
 #include "install_client.h"
+#include "updater.h"
 
 #include <functional>
 #include <memory>
@@ -39,6 +40,8 @@ class StartMenu {
   SettingsStore& settings_;
   InstallClient installer_;
   InstallAssistant assistant_;
+  Updater updater_;
+  std::function<void()> quit_;
   std::unique_ptr<GalleryArt> gallery_;
   std::unique_ptr<rex::ui::ImmediateDrawer> immediate_drawer_;
   std::unique_ptr<rex::ui::ImGuiDrawer> imgui_drawer_;

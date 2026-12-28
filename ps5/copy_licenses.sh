@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # SPDX-License-Identifier: GPL-3.0-only
 set -euo pipefail
-repo=${1:?the repository}; driver=${2:?the folder with the driver checkouts}; out=${3:?where the licences go}
+repo=${1:?the repository}; driver=${2:?the folder with the driver checkouts}; out=${3:?where the licences go}; downloads=${4:?the downloads of the helper}
 rex="$repo/thirdparty/rexglue"; parts="$rex/thirdparty"; upscalers="$repo/src/mantra_renderer/shaders"
 mkdir -p "$out"
 while read -r name file; do
@@ -18,6 +18,8 @@ Mesa-BSL-1.0 $driver/PS5_Mesa/licenses/BSL-1.0
 Mesa-SGI-B-2.0 $driver/PS5_Mesa/licenses/SGI-B-2.0
 LLVM /usr/share/licenses/llvm/LICENSE
 zlib $driver/PS5_Vulkan/.deps/native/zlib/zlib-1.3.2/LICENSE
+Mbed-TLS $downloads/mbedtls-3.6.8/LICENSE
+Mozilla-certificate-list $repo/ps5/installer/update/MPL-2.0.txt
 XenosRecomp $repo/thirdparty/XenosRecomp/LICENSE.md
 smol-v $repo/thirdparty/XenosRecomp/thirdparty/smol-v/license.txt
 zstd $repo/thirdparty/XenosRecomp/thirdparty/zstd/LICENSE

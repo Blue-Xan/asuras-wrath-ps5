@@ -31,6 +31,8 @@ class SpeedMeter {
   uint64_t Update(uint64_t bytes_done) {
     constexpr auto kWindow = std::chrono::seconds(4);
     const auto now = Clock::now();
+    if (!samples_.empty() && bytes_done < samples_.back().second)
+      samples_.clear();
     samples_.emplace_back(now, bytes_done);
     while (samples_.size() > 2 && now - samples_.front().first > kWindow)
       samples_.pop_front();
@@ -83,6 +85,8 @@ void RunLargestAndSmallest(InstallJob& job, size_t count, const Function& functi
     worker.join();
 }
 
+}  // namespace
+
 bool HasFreeSpace(InstallJob& job, const fs::path& folder, uint64_t bytes) {
   std::error_code error;
   const auto space = fs::space(folder, error);
@@ -95,12 +99,23 @@ bool HasFreeSpace(InstallJob& job, const fs::path& folder, uint64_t bytes) {
   return false;
 }
 
-}  // namespace
-
 InstallJob::InstallJob(fs::path folder)
     : folder_(std::move(folder)),
       values_(ReadKeyValues(folder_ / kJobFile)),
-      id_(TextValue(values_, job::kId)) {}
+      id_(TextValue(values_, job::kId)),
+      title_(TextValue(values_, job::kTitle)) {}
+
+bool InstallJob::reported() const {
+  return TextValue(ReadKeyValues(folder_ / kStatusFile), status::kId) == id_;
+}
+
+void InstallJob::StartStage(const std::string& title, uint64_t bytes) {
+  std::lock_guard lock(mutex_);
+  title_ = title;
+  bytes_done_ = 0;
+  bytes_total_ = bytes;
+  started_ = Clock::now();
+}
 
 void InstallJob::Run(const std::function<void(InstallJob&)>& install) {
   std::thread reporter([this] { ReportUntilFinished(); });
@@ -125,6 +140,11 @@ bool InstallJob::BeginFinishing() {
 std::string InstallJob::Problem() {
   std::lock_guard lock(mutex_);
   return problem_;
+}
+
+std::string InstallJob::Title() {
+  std::lock_guard lock(mutex_);
+  return title_;
 }
 
 bool InstallJob::CancelRequested() const {
@@ -156,7 +176,7 @@ void InstallJob::ReportUntilFinished() {
     const bool written =
         WriteKeyValues(folder_ / kStatusFile,
                        {{status::kId, id_},
-                        {status::kTitle, Value(job::kTitle)},
+                        {status::kTitle, Title()},
                         {status::kState, StateName()},
                         {status::kHeartbeat, std::to_string(heartbeat)},
                         {status::kBytesDone, std::to_string(done)},
@@ -178,12 +198,8 @@ void RemoveFolder(const fs::path& folder) {
   constexpr auto kLongestWait = std::chrono::seconds(10);
   constexpr auto kPause = std::chrono::milliseconds(100);
   const auto deadline = Clock::now() + kLongestWait;
-  std::error_code error;
-  fs::remove_all(folder, error);
-  while (fs::exists(folder, error) && Clock::now() < deadline) {
+  while (!RemoveTree(folder) && Clock::now() < deadline)
     std::this_thread::sleep_for(kPause);
-    fs::remove_all(folder, error);
-  }
 }
 
 bool CopyFiles(InstallJob& job, const fs::path& folder, std::vector<CopyTask> tasks) {

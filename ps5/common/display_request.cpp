@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-only
-#include "common/file_io.h"
 #include "display_request.h"
+#include "file_io.h"
 
 #include <algorithm>
 #include <cstdint>
@@ -8,12 +8,12 @@
 #include <string_view>
 #include <vector>
 
-namespace asura {
+namespace recomp {
 
 bool RequestHighRefresh(const std::filesystem::path& title_description, bool wanted) {
   constexpr std::string_view kKey = "\"attribute3\"", kDigits = "0123456789";
   constexpr const char* kHighRefresh = "524352";
-  const std::vector<uint8_t> bytes = recomp::ReadWholeFile(title_description);
+  const std::vector<uint8_t> bytes = ReadWholeFile(title_description);
   std::string text(bytes.begin(), bytes.end());
 
   const size_t key = text.find(kKey);
@@ -34,7 +34,7 @@ bool RequestHighRefresh(const std::filesystem::path& title_description, bool wan
   if (text.compare(value, end - value, request) == 0)
     return true;
   text.replace(value, end - value, request);
-  return recomp::ReplaceFile(title_description, text.data(), text.size());
+  return ReplaceFile(title_description, text.data(), text.size());
 }
 
-}  // namespace asura
+}  // namespace recomp

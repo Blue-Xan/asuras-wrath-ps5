@@ -117,6 +117,16 @@ void InstallClient::DeleteSources(const std::vector<fs::path>& sources) {
   Start(std::move(job));
 }
 
+void InstallClient::RunTask(recomp::KeyValues job, std::string stop_question, TaskDone done) {
+  if (running_)
+    return;
+  installing_.reset();
+  problems_.clear();
+  task_done_ = std::move(done);
+  stop_question_ = std::move(stop_question);
+  Start(std::move(job));
+}
+
 std::vector<InstallSource> InstallClient::TakeFinishedSources() {
   return running_ ? std::vector<InstallSource>{} : std::exchange(finished_, {});
 }
@@ -149,6 +159,13 @@ void InstallClient::Fail(const std::string& problem) {
 void InstallClient::FinishSource(const std::string& problem) {
   running_ = false;
   shown_ = {};
+  stop_question_.clear();
+  if (task_done_) {
+    if (!problem.empty())
+      REXLOG_ERROR("helper: {}", problem);
+    ShowLibraryState();
+    return std::exchange(task_done_, nullptr)(problem);
+  }
   if (!problem.empty()) {
     REXLOG_ERROR("install: {}", problem);
     const std::string name = installing_ && batch_size_ > 1 ? installing_->name + ": " : "";
@@ -243,10 +260,16 @@ void InstallClient::ShowProgress(const recomp::KeyValues& status) {
   const double speed = double(recomp::NumberValue(status, protocol::status::kBytesPerSecond));
   shown_.title = recomp::TextValue(status, protocol::status::kTitle);
   shown_.fraction = total > 0 ? done / total : 0;
+  shown_.stop_question = stop_question_;
   shown_.can_stop =
       recomp::TextValue(status, protocol::status::kState) != protocol::state::kFinishing;
   if (!shown_.can_stop) {
     shown_.progress = "Finishing";
+    return;
+  }
+  if (total <= 0) {
+    shown_.can_stop = stop_question_.empty() && !task_done_;
+    shown_.progress.clear();
     return;
   }
   shown_.progress = FormatBytes(done) + " of " + FormatBytes(total);

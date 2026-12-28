@@ -114,6 +114,7 @@ std::vector<Item> ContentItems(GameLibrary& library, const InstallActions& insta
     if (&add_on == &AddOns().front())
       items.back().heading = "Add-ons";
   }
+  items.push_back(install.app_item());
   return items;
 }
 

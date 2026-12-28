@@ -3,8 +3,8 @@
 
 #include <filesystem>
 
-namespace asura {
+namespace recomp {
 
 bool RequestHighRefresh(const std::filesystem::path& title_description, bool wanted);
 
-}  // namespace asura
+}  // namespace recomp

@@ -1,11 +1,15 @@
 // SPDX-License-Identifier: GPL-3.0-only
+#include "app_version.h"
 #include "controller.h"
 #include "menu_tabs.h"
 #include "payload_loader.h"
 #include "shell/start_screen.h"
 #include "start_menu.h"
 
+#include <cstdlib>
 #include <filesystem>
+#include <string>
+#include <system_error>
 
 #include <rex/logging.h>
 
@@ -22,13 +26,35 @@ bool StartInstallHelper() {
   return SendToElfLoader(kInstallHelper);
 }
 
+bool IsUpdatedByRecompStore() {
+  std::error_code error;
+  return std::filesystem::exists("/app0/recompstore-install.json", error) ||
+         std::filesystem::exists("/data/recompstore/installed/PPSA43817.txt", error);
+}
+
+std::string UpdateFeed() {
+#ifdef ASURA_DEVELOPER_BUILD
+  if (const char* feed = std::getenv("ASURA_UPDATE_FEED"))
+    return feed;
+#endif
+  return kUpdateFeed;
+}
+
 }  // namespace
 
 StartMenu::StartMenu(GameLibrary& library, SettingsStore& settings)
     : library_(library),
       settings_(settings),
       installer_(library, kReferenceList, &StartInstallHelper),
-      assistant_(library, installer_) {}
+      assistant_(library, installer_),
+      updater_(installer_, {.version = kAppVersion,
+                            .feed = UpdateFeed(),
+                            .updated_by_store = IsUpdatedByRecompStore(),
+                            .title = "/app0",
+                            .install = library.folders().install,
+                            .start_helper = &StartInstallHelper,
+                            .high_refresh = [this] { return settings_.Current().frame_rate > 60; },
+                            .close_app = [this] { quit_(); }}) {}
 
 bool StartMenu::Open(rex::ui::Window* window, rex::ui::Presenter* presenter,
                      std::unique_ptr<rex::ui::ImmediateDrawer> immediate_drawer,
@@ -59,6 +85,7 @@ bool StartMenu::Open(rex::ui::Window* window, rex::ui::Presenter* presenter,
   hooks.cancel_install = [this] { installer_.Cancel(); };
   hooks.leaving = [this] { gallery_->Stop(); };
   hooks.play = std::move(events.play);
+  quit_ = events.quit;
   hooks.quit = std::move(events.quit);
   hooks.play_note = [this] {
     return settings_.Summary() + "\nIn the game, L1 + R1 + touch pad opens the settings";
@@ -66,7 +93,12 @@ bool StartMenu::Open(rex::ui::Window* window, rex::ui::Presenter* presenter,
   hooks.play_problem = [this] { return PlayProblem(); };
   hooks.clock = &ClockText;
   hooks.next_picture = [this] { return gallery_->Next(); };
-  hooks.next_question = [this] { return assistant_.NextQuestion(); };
+  hooks.next_question = [this] {
+    auto question = assistant_.NextQuestion();
+    return question ? question : updater_.NextQuestion();
+  };
+  if (settings_.Current().check_for_updates)
+    updater_.Check();
 
   auto tabs = MakeMenuTabs(
       library_, settings_,
@@ -74,7 +106,8 @@ bool StartMenu::Open(rex::ui::Window* window, rex::ui::Presenter* presenter,
        .add_on = [this](const AddOn& add_on) { installer_.InstallAddOn(add_on); },
        .delete_source =
            [this](const std::filesystem::path& source) { installer_.DeleteSources({source}); },
-       .busy = [this] { return installer_.busy(); }});
+       .busy = [this] { return installer_.busy(); },
+       .app_item = [this] { return updater_.MenuItem(); }});
   new recomp::shell::StartScreen(
       imgui_drawer_.get(), recomp::shell::Canvas(std::move(theme), fonts, immediate_drawer_.get()),
       std::move(tabs), std::move(hooks));

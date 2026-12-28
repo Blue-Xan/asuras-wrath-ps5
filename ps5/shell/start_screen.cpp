@@ -245,6 +245,8 @@ StartScreen::Hints StartScreen::AnswerQuestion(const Pad& pressed) {
       ticked.push_back(option.ticked);
     if (accepted && !pressed.back && answered.on_accept)
       answered.on_accept(ticked);
+    if (pressed.back && answered.on_decline)
+      answered.on_decline();
   }
   return hints;
 }

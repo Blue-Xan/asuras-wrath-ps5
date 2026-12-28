@@ -6,6 +6,8 @@
 #include <fstream>
 #include <string>
 
+#include <rex/logging.h>
+
 namespace asura {
 namespace fs = std::filesystem;
 namespace {
@@ -28,48 +30,31 @@ std::optional<fs::file_time_type> LastWrite(const fs::path& save) {
   return latest;
 }
 
-bool CopyFolder(const fs::path& from, const fs::path& to) {
-  std::error_code error;
-  fs::remove_all(to, error);
-  fs::create_directories(to, error);
-  for (fs::recursive_directory_iterator it(from, error), end; !error && it != end;
-       it.increment(error)) {
-    const fs::path copy = to / it->path().lexically_relative(from);
-    if (it->is_directory(error)) {
-      fs::create_directories(copy, error);
-      continue;
-    }
-    if (error || !fs::copy_file(it->path(), copy, error))
-      return false;
-    fs::last_write_time(copy, it->last_write_time(error), error);
-    if (error || !recomp::FlushPath(copy))
-      return false;
-  }
-  return !error;
-}
-
 bool ReplaceSave(const fs::path& from, const fs::path& to, const fs::path& scratch) {
   const fs::path incoming = scratch / "incoming", outgoing = scratch / "outgoing";
-  std::error_code error;
-  if (!CopyFolder(from, incoming)) {
-    fs::remove_all(incoming, error);
+  if (!recomp::RemoveTree(incoming) || !recomp::RemoveTree(outgoing) ||
+      !recomp::CopyTree(from, incoming)) {
+    REXLOG_ERROR("the save could not be copied to {}", incoming.string());
+    recomp::RemoveTree(incoming);
     return false;
   }
-  fs::remove_all(outgoing, error);
+  std::error_code error;
   fs::create_directories(to.parent_path(), error);
   const bool had_target = fs::exists(to, error);
+  error.clear();
   if (had_target)
     fs::rename(to, outgoing, error);
   if (!error)
     fs::rename(incoming, to, error);
   if (error) {
+    REXLOG_ERROR("the save could not be put at {}: {}", to.string(), error.message());
     std::error_code ignored;
     if (had_target && !fs::exists(to, ignored))
       fs::rename(outgoing, to, ignored);
     return false;
   }
   recomp::FlushPath(to.parent_path());
-  fs::remove_all(outgoing, error);
+  recomp::RemoveTree(outgoing);
   return true;
 }
 

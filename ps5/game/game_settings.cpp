@@ -123,6 +123,12 @@ const std::vector<Option>& Options() {
           {{"Original", true}, {"Removed", false}}, 0,
           "Black bars above and below some cutscenes. Without them you see more of the "
           "picture, sometimes more than was meant to be seen."),
+      MakeOption<bool>("check_for_updates", "Look for updates", &S::check_for_updates,
+                       {{"When I ask", false}, {"At start", true}}, 1,
+                       "Asks GitHub for the newest version of this app. Nothing is downloaded "
+                       "before you agree. You can also check under Content. A copy from "
+                       "RecompStore is updated by the store instead.",
+                       "App"),
   };
   return options;
 }

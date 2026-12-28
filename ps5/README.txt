@@ -1,5 +1,5 @@
 ASURA'S WRATH FOR PLAYSTATION 5
-1.0.0 beta 1
+1.1.0
 
 Asura's Wrath running natively on a jailbroken PlayStation 5. It is the
 Xbox 360 game's own code recompiled for the console, not an emulator.
@@ -34,8 +34,16 @@ You do not need the game's title update. This version runs without it.
 
 UPDATE
 
-Close the game and copy the new PPSA43817 folder over the old one. Your
-game, add-ons, settings and save are kept in /data/asura/.
+The start screen tells you when there is a new version. Choose Update,
+then Close and install. A message on the console tells you when it is
+done, and the old version is deleted the next time you start. You can
+also check yourself under Content, or turn the check off in the settings.
+If you installed it with RecompStore, the store updates it instead.
+
+To update from 1.0.0 beta 1, or by hand: close the game and copy the new
+PPSA43817 folder over the old one.
+
+Your game, add-ons, settings and save are kept in /data/asura/.
 
 
 PLAY

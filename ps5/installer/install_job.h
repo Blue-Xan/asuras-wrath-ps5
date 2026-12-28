@@ -11,6 +11,7 @@
 #include <functional>
 #include <mutex>
 #include <string>
+#include <system_error>
 #include <vector>
 
 namespace recomp::install {
@@ -20,6 +21,7 @@ class InstallJob {
   explicit InstallJob(std::filesystem::path folder);
 
   bool valid() const { return !id_.empty(); }
+  bool reported() const;
   const std::filesystem::path& folder() const { return folder_; }
   std::string Value(const char* key) const { return TextValue(values_, key); }
   std::filesystem::path Path(const char* key) const { return Value(key); }
@@ -29,7 +31,9 @@ class InstallJob {
   bool stopped() const { return failed_ || cancelled_; }
   bool succeeded() const { return !stopped(); }
   void Fail(const std::string& problem);
+  void StartStage(const std::string& title, uint64_t bytes);
   void SetTotal(uint64_t bytes) { bytes_total_ = bytes; }
+  void SetDone(uint64_t bytes) { bytes_done_ = bytes; }
   void AddDone(uint64_t bytes) { bytes_done_ += bytes; }
   bool BeginFinishing();
 
@@ -38,6 +42,7 @@ class InstallJob {
   bool CancelRequested() const;
   const char* StateName() const;
   std::string Problem();
+  std::string Title();
 
   std::filesystem::path folder_;
   KeyValues values_;
@@ -52,6 +57,7 @@ class InstallJob {
   std::atomic<bool> cancelled_{false};
   std::mutex mutex_;
   std::string problem_;
+  std::string title_;
 };
 
 struct CopyTask {
@@ -61,6 +67,9 @@ struct CopyTask {
 };
 
 void RemoveFolder(const std::filesystem::path& folder);
+bool HasFreeSpace(InstallJob& job, const std::filesystem::path& folder, uint64_t bytes);
+void RenameWhenFree(const std::filesystem::path& from, const std::filesystem::path& to,
+                    std::error_code& error);
 bool CopyFiles(InstallJob& job, const std::filesystem::path& folder, std::vector<CopyTask> tasks);
 bool ReplaceFolder(InstallJob& job, const std::filesystem::path& staged,
                    const std::filesystem::path& target, const std::filesystem::path& retired);

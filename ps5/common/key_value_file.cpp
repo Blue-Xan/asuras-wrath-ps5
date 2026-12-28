@@ -7,9 +7,8 @@
 
 namespace recomp {
 
-KeyValues ReadKeyValues(const std::filesystem::path& path) {
+KeyValues ParseKeyValues(std::istream& in) {
   KeyValues values;
-  std::ifstream in(path);
   for (std::string line; std::getline(in, line);) {
     if (!line.empty() && line.back() == '\r')
       line.pop_back();
@@ -18,6 +17,11 @@ KeyValues ReadKeyValues(const std::filesystem::path& path) {
     }
   }
   return values;
+}
+
+KeyValues ReadKeyValues(const std::filesystem::path& path) {
+  std::ifstream in(path);
+  return ParseKeyValues(in);
 }
 
 bool WriteKeyValues(const std::filesystem::path& path, const KeyValues& values,

@@ -30,6 +30,10 @@ class InstallClient {
   std::vector<InstallSource> TakeFinishedSources();
   void DeleteSources(const std::vector<std::filesystem::path>& sources);
 
+  using TaskDone = std::function<void(const std::string& problem)>;
+  void RunTask(recomp::KeyValues job, std::string stop_question, TaskDone done);
+  bool helper_answered() const { return running_ && !last_heartbeat_.empty(); }
+
  private:
   using Clock = std::chrono::steady_clock;
 
@@ -55,6 +59,8 @@ class InstallClient {
   std::string problems_;
   std::future<bool> helper_started_;
   std::string last_heartbeat_;
+  TaskDone task_done_;
+  std::string stop_question_;
   bool running_ = false;
   Clock::time_point last_poll_ = Clock::now();
   Clock::time_point last_heartbeat_at_{};

@@ -1,15 +1,63 @@
 // SPDX-License-Identifier: GPL-3.0-only
 #include "file_io.h"
 
+#include <algorithm>
 #include <cerrno>
 #include <fstream>
 #include <iterator>
+#include <string>
 
 #include <fcntl.h>
 #include <sys/stat.h>
 #include <unistd.h>
 
+#include <dirent.h>
+
 namespace recomp {
+namespace {
+
+std::vector<std::string> NamesIn(const std::filesystem::path& folder) {
+  std::vector<std::string> names;
+  if (DIR* stream = opendir(folder.c_str())) {
+    while (const dirent* entry = readdir(stream)) {
+      const std::string name = entry->d_name;
+      if (name != "." && name != "..")
+        names.push_back(name);
+    }
+    closedir(stream);
+  }
+  return names;
+}
+
+bool CopyFileDurably(const std::filesystem::path& from, const std::filesystem::path& to) {
+  constexpr uint64_t kPieceSize = 4u << 20;
+  std::filesystem::path partial = to;
+  partial += ".part";
+  const File source = File::OpenForReading(from);
+  File copy = File::Create(partial);
+  if (!source.is_open() || !copy.is_open())
+    return false;
+  const uint64_t size = source.Size();
+  std::vector<uint8_t> piece(size_t(std::min(size, kPieceSize)));
+  bool copied = true;
+  for (uint64_t done = 0; copied && done < size;) {
+    const size_t count = size_t(std::min<uint64_t>(size - done, piece.size()));
+    copied = source.ReadAt(done, piece.data(), count) && copy.Write(piece.data(), count);
+    done += count;
+  }
+  copied = copied && copy.Flush();
+  std::error_code error;
+  if (copy.Close() && copied)
+    std::filesystem::rename(partial, to, error);
+  if (!copied || error) {
+    std::filesystem::remove(partial, error);
+    return false;
+  }
+  const File finished = File::OpenForReading(to);
+  return finished.is_open() && finished.Size() == size;
+}
+
+}  // namespace
 
 File& File::operator=(File&& other) noexcept {
   if (this != &other) {
@@ -83,6 +131,32 @@ std::vector<uint8_t> ReadWholeFile(const std::filesystem::path& path) {
 bool FlushPath(const std::filesystem::path& path) {
   File file = File::OpenForReading(path);
   return file.is_open() && file.Flush();
+}
+
+bool RemoveTree(const std::filesystem::path& path) {
+  const int descriptor = open(path.c_str(), O_RDONLY | O_DIRECTORY | O_NOFOLLOW);
+  if (descriptor < 0) {
+    if (errno == ENOENT)
+      return true;
+    return unlink(path.c_str()) == 0 || errno == ENOENT;
+  }
+  close(descriptor);
+  bool removed = true;
+  for (const std::string& name : NamesIn(path))
+    removed = RemoveTree(path / name) && removed;
+  return rmdir(path.c_str()) == 0 && removed;
+}
+
+bool CopyTree(const std::filesystem::path& from, const std::filesystem::path& to) {
+  std::error_code error;
+  if (std::filesystem::is_directory(from, error)) {
+    std::filesystem::create_directories(to, error);
+    bool copied = std::filesystem::is_directory(to, error);
+    for (const std::string& name : NamesIn(from))
+      copied = copied && CopyTree(from / name, to / name);
+    return copied && FlushPath(to);
+  }
+  return CopyFileDurably(from, to);
 }
 
 bool ReplaceFile(const std::filesystem::path& path, const void* data, size_t size,

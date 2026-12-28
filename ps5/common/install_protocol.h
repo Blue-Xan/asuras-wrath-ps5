@@ -7,6 +7,8 @@ inline constexpr const char* kJobFile = "job";
 inline constexpr const char* kStatusFile = "status";
 inline constexpr const char* kCancelFile = "cancel";
 inline constexpr const char* kLockFile = "lock";
+inline constexpr const char* kUpdateRequestFile = "update_request";
+inline constexpr const char* kUpdateOfferFile = "update_offer";
 
 namespace job {
 inline constexpr const char* kId = "id";
@@ -18,7 +20,33 @@ inline constexpr const char* kPackage = "package";
 inline constexpr const char* kUserFolder = "user_folder";
 inline constexpr const char* kDeleteCount = "delete_count";
 inline constexpr const char* kDeletePrefix = "delete_";
+inline constexpr const char* kTask = "task";
+inline constexpr const char* kTitleProcess = "title_process";
+inline constexpr const char* kTitleMarker = "title_marker";
+inline constexpr const char* kHighRefresh = "high_refresh";
 }  // namespace job
+
+namespace task {
+inline constexpr const char* kDownloadUpdate = "download_update";
+inline constexpr const char* kApplyUpdate = "apply_update";
+inline constexpr const char* kRemoveUpdate = "remove_update";
+}  // namespace task
+
+namespace update {
+inline constexpr const char* kFeed = "feed";
+inline constexpr const char* kVersion = "version";
+inline constexpr const char* kAddress = "address";
+inline constexpr const char* kSize = "size";
+inline constexpr const char* kSha256 = "sha256";
+inline constexpr const char* kNotePrefix = "note_";
+inline constexpr const char* kStage = "stage";
+inline constexpr const char* kReady = "ready";
+inline constexpr const char* kApplying = "applying";
+inline constexpr const char* kApplied = "applied";
+inline constexpr const char* kFolder = "update";
+inline constexpr const char* kStageFile = "stage";
+inline constexpr const char* kMarkerFile = "update.id";
+}  // namespace update
 
 namespace status {
 inline constexpr const char* kId = "id";

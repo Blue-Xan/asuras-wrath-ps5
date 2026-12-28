@@ -58,6 +58,7 @@ std::vector<recomp::shell::Credit> Credits() {
       {"SDL, Dear ImGui", "The window and the drawing of this screen"},
       {"AMD FSR 1", "Upscaling. Also Snapdragon GSR 1 by Qualcomm and NVIDIA Image Scaling."},
       {"libmspack", "Unpacking the game's files"},
+      {"Mbed TLS, zlib", "Safe downloads and unpacking for updates"},
       {"Real-ESRGAN",
        "The network that enlarges the paintings behind this screen, by Xintao Wang and "
        "contributors"},

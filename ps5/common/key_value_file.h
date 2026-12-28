@@ -5,6 +5,7 @@
 
 #include <cstdint>
 #include <filesystem>
+#include <istream>
 #include <map>
 #include <string>
 
@@ -12,6 +13,7 @@ namespace recomp {
 
 using KeyValues = std::map<std::string, std::string>;
 
+KeyValues ParseKeyValues(std::istream& in);
 KeyValues ReadKeyValues(const std::filesystem::path& path);
 bool WriteKeyValues(const std::filesystem::path& path, const KeyValues& values,
                     Durability durability = Durability::kFlushed);

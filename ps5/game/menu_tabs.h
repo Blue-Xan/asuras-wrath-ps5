@@ -17,6 +17,7 @@ struct InstallActions {
   std::function<void(const AddOn&)> add_on;
   std::function<void(const std::filesystem::path&)> delete_source;
   std::function<bool()> busy;
+  std::function<recomp::shell::Item()> app_item;
 };
 
 std::vector<recomp::shell::Tab> MakeMenuTabs(GameLibrary& library, SettingsStore& settings,

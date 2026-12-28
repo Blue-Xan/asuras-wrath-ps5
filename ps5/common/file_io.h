@@ -34,6 +34,10 @@ class File {
 
 std::vector<uint8_t> ReadWholeFile(const std::filesystem::path& path);
 bool FlushPath(const std::filesystem::path& path);
+// Stands in for remove_all, copy_file and hard links, which can report success on the PS5 without
+// doing anything: openat, unlinkat and link return their error code there instead of -1.
+bool RemoveTree(const std::filesystem::path& path);
+bool CopyTree(const std::filesystem::path& from, const std::filesystem::path& to);
 enum class Durability { kFlushed, kBestEffort };
 bool ReplaceFile(const std::filesystem::path& path, const void* data, size_t size,
                  Durability durability = Durability::kFlushed);

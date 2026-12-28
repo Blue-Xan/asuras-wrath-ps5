@@ -37,6 +37,12 @@ If you try one that is not tested, please report how it went.
 
 Add-ons install with it: copy their package files to the same folder. They are recognised by their contents, so any file name works, in subfolders too. Add-ons you copy later are offered the next time you open the game.
 
+## Update
+
+The start screen tells you when there is a new version, downloads it when you agree, checks it and installs it. The old version is deleted once the new one has started. You can turn the check off in the settings. Copies installed with RecompStore are updated by the store.
+
+From 1.0.0 beta 1, update by hand once: close the game and copy the new `PPSA43817` folder over the old one.
+
 ## The start screen
 
 - **Home**: install and play

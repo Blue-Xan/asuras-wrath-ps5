@@ -66,6 +66,8 @@ StartScreen::Hints StartScreen::DrawHome(const InstallStatus& install, const Pad
 StartScreen::Hints StartScreen::DrawInstallProgress(const InstallStatus& install,
                                                     const Pad& pressed) {
   constexpr float kBarY = 400, kBarWidth = 470, kQuestionY = 504, kQuestionWrap = 440;
+  constexpr const char* kStopInstalling =
+      "Stop installing? The files copied so far are removed. Your own copy stays.";
   confirming_ = install.can_stop && confirming_ != pressed.back;
   if (confirming_ && pressed.accept) {
     confirming_ = false;
@@ -77,15 +79,15 @@ StartScreen::Hints StartScreen::DrawInstallProgress(const InstallStatus& install
   if (!confirming_)
     return {{Button::kCircle, "Stop"}};
   canvas_.Text(canvas_.text_font(), 17, ImVec2(kLeft, kQuestionY), canvas_.theme().ink,
-               "Stop installing? The files copied so far are removed. Your own copy stays.",
+               install.stop_question.empty() ? kStopInstalling : install.stop_question,
                kQuestionWrap);
-  return {{Button::kCross, "Stop"}, {Button::kCircle, "Keep installing"}};
+  return {{Button::kCross, "Stop"}, {Button::kCircle, "Keep going"}};
 }
 
 StartScreen::Hints StartScreen::DrawItems(const Tab& tab, const InstallStatus& install,
                                           const Pad& pressed) {
   constexpr float kRowHeight = 40, kHeadingHeight = 30, kSectionGap = 16;
-  constexpr float kProgressY = 540, kProgressWidth = 640;
+  constexpr float kProgressY = 552, kProgressWidth = 640;
   const std::vector<Item> items = tab.items();
   if (items.empty())
     return {};

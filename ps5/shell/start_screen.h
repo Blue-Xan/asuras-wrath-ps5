@@ -61,6 +61,7 @@ struct InstallStatus {
   std::string progress;
   std::string message;
   std::string problem;
+  std::string stop_question;
   bool can_stop = true;
 };
 
@@ -92,6 +93,7 @@ struct Question {
   std::string decline_label;
   std::vector<QuestionOption> options;
   std::function<void(const std::vector<bool>& ticked)> on_accept;
+  std::function<void()> on_decline;
 };
 
 struct Hooks {

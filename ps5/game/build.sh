@@ -51,11 +51,11 @@ sources=(
     src/game/{scaleform_pointer,script_frame_scale,skip_intro,spin_wait,translation}.cpp
     src/debug/fault_report.cpp src/input/active_device.cpp src/ui/{fps_counter,translation}.cpp
     src/platform/platform_ps5.cpp tools/mantra_shadergen/xxx_package.cpp
-    ps5/common/{add_on_package,disc_image,file_io,key_value_file}.cpp
+    ps5/common/{add_on_package,disc_image,display_request,file_io,key_value_file,version}.cpp
     ps5/shell/{canvas,ember_field,press_tracker,quick_menu,start_screen,start_screen_pages,theme,upscaler}.cpp
-    ps5/game/{controller,crash_reporter,credits,display_request,engine_settings,game_overlay,gallery_art}.cpp
+    ps5/game/{controller,crash_reporter,credits,engine_settings,game_overlay,gallery_art}.cpp
     ps5/game/{game_library,game_settings,install_assistant,install_client,launcher_stubs,main,menu_tabs,payload_loader}.cpp
-    ps5/game/{save_backup,start_menu,title_app,title_exit,title_log}.cpp
+    ps5/game/{save_backup,start_menu,title_app,title_exit,title_log,updater}.cpp
 )
 [ -z "${DEVELOPER_BUILD:-}" ] || sources+=(ps5/game/{developer_tools,profiler}.cpp)
 newest_header=$(find "$repo/src" "$repo/ps5" "$repo/tools/mantra_shadergen" \( -name '*.h' -o -name '*.inc' \) \

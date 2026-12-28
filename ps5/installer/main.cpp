@@ -1,9 +1,11 @@
 // SPDX-License-Identifier: GPL-3.0-only
 #include "common/install_protocol.h"
 #include "installers.h"
+#include "update/updates.h"
 
 #include <chrono>
 #include <filesystem>
+#include <string>
 #include <thread>
 
 #include <fcntl.h>
@@ -41,13 +43,21 @@ class InstallLock {
 
 int main(int argc, char** argv) {
   const std::filesystem::path folder = argc > 1 ? argv[1] : RECOMP_JOB_FOLDER;
+  recomp::update::AnswerUpdateRequest(folder);
   const InstallLock lock(folder / kLockFile);
   if (!lock.Acquire(std::chrono::seconds(8)))
     return 1;
   InstallJob job(folder);
-  if (!job.valid())
+  if (!job.valid() || job.reported())
     return 1;
-  if (!job.Value(job::kDeleteCount).empty()) {
+  const std::string wanted = job.Value(job::kTask);
+  if (wanted == task::kDownloadUpdate) {
+    job.Run(recomp::update::DownloadUpdate);
+  } else if (wanted == task::kApplyUpdate) {
+    job.Run(recomp::update::ApplyUpdate);
+  } else if (wanted == task::kRemoveUpdate) {
+    job.Run(recomp::update::RemoveUpdate);
+  } else if (!job.Value(job::kDeleteCount).empty()) {
     job.Run(asura::install::DeleteSources);
   } else if (!job.Value(job::kPackage).empty()) {
     job.Run(asura::install::InstallAddOn);

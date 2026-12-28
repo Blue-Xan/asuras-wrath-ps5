@@ -113,9 +113,12 @@ cp "$MODELS_DIR"/* "$app/models/"
 cp "$SHADERS" "$app/shaders/mantra_shaders.mshc"
 cp -r "$THEME_DIR" "$app/themes/"
 cp "$HELPER" "$app/payloads/recomp-installer.elf"
+version=$(sed -n 's/.*kAppVersion = "\(.*\)";/\1/p' "$here/game/app_version.h")
+[ -n "$version" ] || { echo "no version in app_version.h" >&2; exit 1; }
+printf '{"version": "v%s"}\n' "$version" > "$app/recompstore.json"
 cp "$here/LICENSE" "$app/LICENSE"
 cp "$here/README.txt" "$app/README.txt"
-bash "$here/copy_licenses.sh" "$here/.." "$root/.." "$app/licenses"
+bash "$here/copy_licenses.sh" "$here/.." "$root/.." "$app/licenses" "$DOWNLOADS"
 [[ -f $root/runtime/libc.prx ]] || bash "$root/tools/rebuild-libc.sh"
 (cd "$root/runtime" && sha256sum --check --strict --quiet libc.prx.sha256)
 cp "$root/runtime/libc.prx" "$app/sce_module/libc.prx"

@@ -199,8 +199,9 @@ if [ ! -f "$payload_sdk/target/lib/libc++.a" ]; then
     ( cd /root/ps5sdk/sdk && PS5_PAYLOAD_SDK="$payload_sdk" logged helper-libcxx bash libcxx.sh )
 fi
 export HELPER="$work/recomp-installer.elf"
-logged helper "$payload_sdk/bin/prospero-clang++" -std=c++20 -O2 -ffile-prefix-map="$repo/=" -DRECOMP_JOB_FOLDER='"/data/asura/install"' \
-    -I"$repo/ps5" "$repo"/ps5/installer/*.cpp "$repo"/ps5/common/*.cpp -o "$HELPER" -lpthread
+tools="$payload_sdk/bin"
+CXX="$tools/prospero-clang++" CC="$tools/prospero-clang" AR="$tools/prospero-ar" logged helper bash "$repo/ps5/installer/build.sh" \
+    "$HELPER" "$work/downloads" "$work/helper" '-DRECOMP_JOB_FOLDER="/data/asura/install"'
 finish helper
 
 begin "shaders (492 MB to download the first time)"
@@ -231,7 +232,7 @@ finish shaders
 
 begin "game (about 230 files)"
 export PS5_VULKAN="$driver" ASURA_BUILD="$build" ASURA_WORK="$work/game-ps5${developer:+-developer}" TITLE="$title" JOBS="$jobs"
-export DEVELOPER_BUILD="$developer"
+export DEVELOPER_BUILD="$developer" DOWNLOADS="$work/downloads"
 logged game bash "$repo/ps5/game/build.sh"
 app="$ASURA_WORK/dist/$title"
 [ -f "$app/eboot.bin" ] || fail "no eboot.bin in $app"

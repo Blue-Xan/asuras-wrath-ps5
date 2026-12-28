@@ -34,6 +34,7 @@ struct GameSettings {
   Language language = Language::kEnglish;
   bool skip_logos = false;
   bool cutscene_bars = true;
+  bool check_for_updates = true;
 };
 
 class SettingsStore {

@@ -1,9 +1,9 @@
 // SPDX-License-Identifier: GPL-3.0-only
 // From holdmysocks/mcla-recomp (GPL-3.0), modified
 #include "common/content_paths.h"
+#include "common/display_request.h"
 #include "crash_reporter.h"
 #include "debug/fault_report.h"
-#include "display_request.h"
 #include "engine_settings.h"
 #include "game/frame_rate.h"
 #include "game/scaleform_layout.h"
@@ -77,7 +77,7 @@ std::unique_ptr<rex::system::IInputSystem> CreateInput(std::function<void()> ope
 
 void RequestDisplay(const GameSettings& settings) {
   constexpr int kStandardRate = 60;
-  if (!RequestHighRefresh("/app0/sce_sys/param.json", settings.frame_rate > kStandardRate))
+  if (!recomp::RequestHighRefresh("/app0/sce_sys/param.json", settings.frame_rate > kStandardRate))
     REXLOG_WARN("the console could not be asked for another refresh rate");
 }
 
