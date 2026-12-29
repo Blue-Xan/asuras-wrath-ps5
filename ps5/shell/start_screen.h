@@ -20,6 +20,7 @@ namespace recomp::shell {
 struct Choice {
   std::string label;
   std::string help;
+  bool restart = false;
 };
 
 struct Setting {
@@ -35,15 +36,32 @@ struct Setting {
 
 void ChangeSetting(Setting& setting, const Pad& pressed);
 
+struct SettingPage {
+  size_t group = 0;
+  size_t row = 0;
+  bool editing = false;
+
+  void Move(std::vector<Setting>& settings, const Pad& pressed, bool quick);
+  void Draw(Canvas& canvas, const std::vector<Setting>& settings, bool quick, bool focused) const;
+};
+
 struct Item {
+  struct Action {
+    std::string label;
+    std::string confirmation;
+    std::function<void()> run;
+  };
+
   std::string heading;
   std::string label;
   std::string state;
   std::string help;
+  std::string room;
   bool highlighted = false;
   std::string action_label;
   std::string confirmation;
   std::function<void()> action;
+  Action secondary;
 };
 
 struct Credit {
@@ -63,6 +81,7 @@ struct InstallStatus {
   std::string problem;
   std::string stop_question;
   bool can_stop = true;
+  bool compare = false;
 };
 
 struct Tab {
@@ -94,9 +113,12 @@ struct Question {
   std::vector<QuestionOption> options;
   std::function<void(const std::vector<bool>& ticked)> on_accept;
   std::function<void()> on_decline;
+  bool prominent = false;
 };
 
 struct Hooks {
+  std::string version;
+  std::string play_hint;
   std::function<Pad()> read_pad;
   std::function<InstallStatus()> install_status;
   std::function<void()> start_install;
@@ -130,9 +152,11 @@ class StartScreen final : public rex::ui::ImGuiDialog {
   void GoToTab(size_t index);
   void MoveSelection(int count, const Pad& pressed);
 
-  void DrawBackground(float dt);
-  void DrawHeader(const Pad& pressed, float dt);
-  void DrawFooter(const Hints& hints);
+  void DrawBackground(float dt, const InstallStatus& install);
+  Pad Navigate(Pad pressed, bool installing);
+  void DrawPane();
+  void DrawFooter(const Hints& hints, float x);
+  void Ask(Question question, float delay = 0.6f);
   void DrawFadeToGame(float dt);
   Hints DrawQuestion(const Pad& pressed, float dt);
   Hints AnswerQuestion(const Pad& pressed);
@@ -142,14 +166,11 @@ class StartScreen final : public rex::ui::ImGuiDialog {
   Hints DrawHome(const InstallStatus& install, const Pad& pressed);
   Hints DrawInstallProgress(const InstallStatus& install, const Pad& pressed);
   Hints DrawItems(const Tab& tab, const InstallStatus& install, const Pad& pressed);
-  Hints DrawSettings(Tab& tab, const Pad& pressed, float dt);
+  Hints DrawSettings(Tab& tab, const Pad& pressed);
   Hints DrawCredits(const Tab& tab, const Pad& pressed, float dt);
 
-  void DrawSettingValue(const Setting& setting, float y, bool selected);
-  void DrawRowLabel(const std::string& label, float y, bool selected);
   void DrawProgressBar(ImVec2 position, float width, const InstallStatus& install);
   void DrawMarker(float x, float y, float height);
-  void DrawHelp(const std::string& title, const std::string& text);
 
   Canvas canvas_;
   EmberField embers_;
@@ -157,21 +178,31 @@ class StartScreen final : public rex::ui::ImGuiDialog {
   Hooks hooks_;
 
   size_t tab_ = 0;
-  size_t previous_tab_ = 0;
+  size_t painting_ = 0;
+  size_t shown_art_ = 0;
+  size_t last_art_ = 0;
+  float art_seconds_ = 0;
+  float painting_seconds_ = 0;
+  bool comparison_ = false;
   float seconds_on_tab_ = 0;
   int selected_ = 0;
   std::optional<float> marker_y_;
-  std::optional<ImVec2> underline_;
+  bool page_ = false;
+  float page_focus_ = 0;
+  SettingPage settings_;
   float scroll_ = 0;
-  float credits_pause_ = 0;
+  bool credits_stopped_ = false;
 
   float time_ = 0;
   float next_play_check_ = 0;
   std::string play_problem_;
   float shown_fraction_ = 0;
-  bool confirming_ = false;
+  bool stopping_ = false;
+  std::string reported_problem_;
   std::optional<Question> question_;
   float question_seconds_ = 0;
+  float question_delay_ = 0;
+  float question_scroll_ = 0;
   int question_row_ = 0;
   PressTracker presses_;
   bool leaving_for_game_ = false;

@@ -2089,7 +2089,7 @@ index 05979a3..4113ca6 100644
  
  if(WIN32)
 diff --git a/src/system/xmemory.cpp b/src/system/xmemory.cpp
-index 76cc877..0de733a 100644
+index 76cc877..9e43dc8 100644
 --- a/src/system/xmemory.cpp
 +++ b/src/system/xmemory.cpp
 @@ -20,6 +20,11 @@
@@ -2117,7 +2117,33 @@ index 76cc877..0de733a 100644
  REXCVAR_DEFINE_BOOL(protect_on_release, false, "Memory",
                      "Protect released memory to prevent accesses");
  
-@@ -148,8 +159,8 @@ bool Memory::Initialize() {
+@@ -131,6 +142,15 @@ Memory::~Memory() {
+   physical_membase_ = nullptr;
+ }
+ 
++#if REX_PLATFORM_PS5
++// Installed titles back the arena with direct memory, which is taken in full.
++// No view uses the 1792 MB between the xex pages and physical memory, so
++// physical memory follows the xex pages directly and the title keeps the rest.
++constexpr uint64_t kPhysicalFileOffset = 0x90000000ull;
++#else
++constexpr uint64_t kPhysicalFileOffset = 0x100000000ull;
++#endif
++
+ bool Memory::Initialize() {
+   file_name_ = fmt::format("xenia_memory_{}", chrono::Clock::QueryHostTickCount());
+ 
+@@ -138,7 +158,8 @@ bool Memory::Initialize() {
+   // uncommitted (so it shouldn't expand page file).
+   // Round up to allocation granularity to accommodate platforms with large pages.
+   const size_t mapping_size =
+-      rex::round_up(static_cast<size_t>(0x120000000ull) + system_allocation_granularity_,
++      rex::round_up(static_cast<size_t>(kPhysicalFileOffset + 0x20000000ull) +
++                        system_allocation_granularity_,
+                     static_cast<size_t>(system_allocation_granularity_));
+   mapping_ = rex::memory::CreateFileMappingHandle(file_name_, mapping_size,
+                                                   rex::memory::PageAccess::kReadWrite, false);
+@@ -148,8 +169,8 @@ bool Memory::Initialize() {
      return false;
    }
  
@@ -2128,8 +2154,42 @@ index 76cc877..0de733a 100644
    // into it with MAP_SHARED|MAP_FIXED so all views share the same backing fd.
    if (MapViewsMac()) {
      REXSYS_ERROR("Unable to find a continuous block in the 64bit address space.");
-@@ -312,7 +323,7 @@ static const struct {
-         0x0000000100000000ull,
+@@ -273,7 +294,7 @@ static const struct {
+     {
+         0x7F000000,
+         0x7FFFFFFF,
+-        0x0000000100000000ull,
++        kPhysicalFileOffset,
+     },
+     //  (256mb) - xex 64k pages
+     {
+@@ -291,28 +312,28 @@ static const struct {
+     {
+         0xA0000000,
+         0xBFFFFFFF,
+-        0x0000000100000000ull,
++        kPhysicalFileOffset,
+     },
+     //          - physical 16mb pages
+     {
+         0xC0000000,
+         0xDFFFFFFF,
+-        0x0000000100000000ull,
++        kPhysicalFileOffset,
+     },
+     //          - physical 4k pages
+     {
+         0xE0000000,
+         0xFFFFFFFF,
+-        0x0000000100001000ull,
++        kPhysicalFileOffset + 0x1000,
+     },
+     //          - physical raw
+     {
+         0x100000000,
+         0x11FFFFFFF,
+-        0x0000000100000000ull,
++        kPhysicalFileOffset,
      },
  };
 -#if REX_PLATFORM_MAC
@@ -2137,7 +2197,7 @@ index 76cc877..0de733a 100644
  int Memory::MapViewsMac() {
    assert_true(rex::countof(map_info) == rex::countof(views_.all_views));
  
-@@ -323,7 +334,18 @@ int Memory::MapViewsMac() {
+@@ -323,7 +344,18 @@ int Memory::MapViewsMac() {
        static_cast<size_t>(map_info[rex::countof(map_info) - 1].virtual_address_end -
                            map_info[0].virtual_address_start + 1);
  
@@ -2156,7 +2216,7 @@ index 76cc877..0de733a 100644
    if (reserved_base == MAP_FAILED) {
      REXSYS_ERROR("MapViewsMac: reserve failed: {}", std::strerror(errno));
      return 1;
-@@ -337,15 +359,27 @@ int Memory::MapViewsMac() {
+@@ -337,15 +369,27 @@ int Memory::MapViewsMac() {
                                             map_info[n].virtual_address_start + 1);
      size_t file_offset = static_cast<size_t>(map_info[n].target_address & granularity_mask);
      void* target_address = mapping_base + map_info[n].virtual_address_start;
@@ -2184,7 +2244,7 @@ index 76cc877..0de733a 100644
        for (auto& view : views_.all_views) {
          view = nullptr;
        }
-@@ -356,7 +390,7 @@ int Memory::MapViewsMac() {
+@@ -356,7 +400,7 @@ int Memory::MapViewsMac() {
  
    return 0;
  }
@@ -2193,7 +2253,7 @@ index 76cc877..0de733a 100644
  
  int Memory::MapViews(uint8_t* mapping_base) {
    assert_true(rex::countof(map_info) == rex::countof(views_.all_views));
-@@ -533,6 +567,9 @@ runtime::MMIORange* Memory::LookupVirtualMappedRange(uint32_t virtual_address) {
+@@ -533,6 +577,9 @@ runtime::MMIORange* Memory::LookupVirtualMappedRange(uint32_t virtual_address) {
  
  bool Memory::AccessViolationCallback(std::unique_lock<std::recursive_mutex> global_lock_locked_once,
                                       void* host_address, bool is_write) {
@@ -2203,7 +2263,7 @@ index 76cc877..0de733a 100644
    // Access via physical_membase_ is special, when need to bypass everything
    // (for instance, for a data provider to actually write the data) so only
    // triggering callbacks on virtual memory regions.
-@@ -915,6 +952,9 @@ std::unique_lock<std::recursive_mutex> BaseHeap::AcquireHostPageReconcileLock()
+@@ -915,6 +962,9 @@ std::unique_lock<std::recursive_mutex> BaseHeap::AcquireHostPageReconcileLock()
  }
  
  bool BaseHeap::SyncHostPageAccess(uint32_t start_page_number, uint32_t end_page_number) {
@@ -2213,7 +2273,7 @@ index 76cc877..0de733a 100644
    const uint32_t host_page_size = memory_->system_page_size_;
    if (page_size_ >= host_page_size) {
      return true;
-@@ -1883,6 +1923,16 @@ void PhysicalHeap::Initialize(memory::Memory* memory, uint8_t* membase, HeapType
+@@ -1883,6 +1933,16 @@ void PhysicalHeap::Initialize(memory::Memory* memory, uint8_t* membase, HeapType
                         host_address_offset);
    parent_heap_ = parent_heap;
    system_page_size_ = uint32_t(rex::memory::page_size());
@@ -2230,7 +2290,7 @@ index 76cc877..0de733a 100644
  
    system_page_count_ =
        (size_t(heap_size_) + host_address_offset + (system_page_size_ - 1)) / system_page_size_;
-@@ -2065,6 +2115,9 @@ bool PhysicalHeap::Protect(uint32_t address, uint32_t size, uint32_t protect,
+@@ -2065,6 +2125,9 @@ bool PhysicalHeap::Protect(uint32_t address, uint32_t size, uint32_t protect,
  void PhysicalHeap::EnableAccessCallbacks(uint32_t physical_address, uint32_t length,
                                           bool enable_invalidation_notifications,
                                           bool enable_data_providers) {
@@ -2240,7 +2300,7 @@ index 76cc877..0de733a 100644
    // TODO(Triang3l): Implement data providers.
    assert_false(enable_data_providers);
    if (!enable_invalidation_notifications && !enable_data_providers) {
-@@ -2175,6 +2228,9 @@ void PhysicalHeap::EnableAccessCallbacks(uint32_t physical_address, uint32_t len
+@@ -2175,6 +2238,9 @@ void PhysicalHeap::EnableAccessCallbacks(uint32_t physical_address, uint32_t len
  bool PhysicalHeap::TriggerCallbacks(std::unique_lock<std::recursive_mutex> global_lock_locked_once,
                                      uint32_t virtual_address, uint32_t length, bool is_write,
                                      bool unwatch_exact_range, bool unprotect) {
@@ -2250,7 +2310,7 @@ index 76cc877..0de733a 100644
    // TODO(Triang3l): Support read watches.
    assert_true(is_write);
    if (!is_write) {
-@@ -2338,13 +2394,16 @@ std::unique_lock<std::recursive_mutex> PhysicalHeap::AcquireHostPageReconcileLoc
+@@ -2338,13 +2404,16 @@ std::unique_lock<std::recursive_mutex> PhysicalHeap::AcquireHostPageReconcileLoc
  }
  
  bool PhysicalHeap::IsHostPageWriteWatched(uint32_t host_page_number) const {

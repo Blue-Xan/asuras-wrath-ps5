@@ -8,6 +8,7 @@ std::vector<recomp::shell::Credit> Credits() {
       {"This version", ""},
       {"BlueXan", "PlayStation 5 port, start screen and installer"},
       {"Claude by Anthropic", "Helped write and test the port"},
+      {"Astra by OpenAI", "Helped write this version"},
 
       {"The game", ""},
       {"CyberConnect2", "Made Asura's Wrath"},
@@ -63,6 +64,17 @@ std::vector<recomp::shell::Credit> Credits() {
        "The network that enlarges the paintings behind this screen, by Xintao Wang and "
        "contributors"},
       {"Inter", "The typeface of this text, by The Inter Project Authors"},
+
+      {"4K textures", ""},
+      {"Real-ESRGAN",
+       "x4plus and x4plus-anime (BSD 3-Clause)\n"
+       "https://github.com/xinntao/Real-ESRGAN"},
+      {"4x-PBRify V4",
+       "Kim2091 (CC0 1.0)\n"
+       "https://openmodeldb.info/models/4x-PBRify-UpscalerV4"},
+      {"SeedVR2",
+       "ByteDance (Apache 2.0)\n"
+       "https://github.com/ByteDance-Seed/SeedVR"},
 
       {"Licence", ""},
       {"GPL-3.0", "Free software. The source code comes with every release."},

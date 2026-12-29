@@ -54,7 +54,8 @@ StartMenu::StartMenu(GameLibrary& library, SettingsStore& settings)
                             .install = library.folders().install,
                             .start_helper = &StartInstallHelper,
                             .high_refresh = [this] { return settings_.Current().frame_rate > 60; },
-                            .close_app = [this] { quit_(); }}) {}
+                            .close_app = [this] { quit_(); }}),
+      packs_(library, installer_) {}
 
 bool StartMenu::Open(rex::ui::Window* window, rex::ui::Presenter* presenter,
                      std::unique_ptr<rex::ui::ImmediateDrawer> immediate_drawer,
@@ -75,27 +76,43 @@ bool StartMenu::Open(rex::ui::Window* window, rex::ui::Presenter* presenter,
   gallery_ = std::make_unique<GalleryArt>(library_, kUpscalerWeights);
 
   recomp::shell::Hooks hooks;
+  hooks.version = std::string("v") + kAppVersion;
+  hooks.play_hint = "In game, press L1 + R1 + touch pad for settings";
   hooks.read_pad = &ReadMenuPad;
   hooks.install_status = [this] {
-    const auto status = installer_.Status();
-    gallery_->SetPaused(installer_.busy());
+    const bool pack = packs_.busy();
+    auto status = pack ? packs_.Status() : installer_.Status();
+    status.compare = pack && status.title != "Removing 4K textures";
+    gallery_->SetPaused(installer_.busy() && !status.compare);
     return status;
   };
   hooks.start_install = [this] { installer_.InstallEverything(); };
-  hooks.cancel_install = [this] { installer_.Cancel(); };
+  hooks.cancel_install = [this] {
+    if (packs_.busy())
+      packs_.Cancel();
+    else
+      installer_.Cancel();
+  };
   hooks.leaving = [this] { gallery_->Stop(); };
   hooks.play = std::move(events.play);
   quit_ = events.quit;
   hooks.quit = std::move(events.quit);
-  hooks.play_note = [this] {
-    return settings_.Summary() + "\nIn the game, L1 + R1 + touch pad opens the settings";
-  };
+  hooks.play_note = [this] { return settings_.Summary(); };
   hooks.play_problem = [this] { return PlayProblem(); };
   hooks.clock = &ClockText;
   hooks.next_picture = [this] { return gallery_->Next(); };
   hooks.next_question = [this] {
     auto question = assistant_.NextQuestion();
-    return question ? question : updater_.NextQuestion();
+    if (!question)
+      question = updater_.NextQuestion();
+    if (!question)
+      question = packs_.NextQuestion();
+    if (question && question->title == "Download 4K textures?") {
+      question->prominent = true;
+      question->accept_label = "Yes";
+      question->text = "Sharper characters, scenery, menus and text.\n\n" + question->text;
+    }
+    return question;
   };
   if (settings_.Current().check_for_updates)
     updater_.Check();
@@ -107,7 +124,9 @@ bool StartMenu::Open(rex::ui::Window* window, rex::ui::Presenter* presenter,
        .delete_source =
            [this](const std::filesystem::path& source) { installer_.DeleteSources({source}); },
        .busy = [this] { return installer_.busy(); },
-       .app_item = [this] { return updater_.MenuItem(); }});
+       .app_item = [this] { return updater_.MenuItem(); },
+       .pack_item = [this] { return packs_.MenuItem(); },
+       .remove_item = [this] { return packs_.RemoveItem(); }});
   new recomp::shell::StartScreen(
       imgui_drawer_.get(), recomp::shell::Canvas(std::move(theme), fonts, immediate_drawer_.get()),
       std::move(tabs), std::move(hooks));

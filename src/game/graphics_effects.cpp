@@ -73,6 +73,8 @@ std::string QualityValue(size_t setting, uint8_t level, std::string_view key,
     if (key == "MaxShadowResolution") return pick("512", "768", "2048");
     if (key == "MaxWholeSceneDominantShadowResolution") return pick("640", "1024", "2048");
     if (key == "ShadowFilterQualityBias") return pick("-1", "", "1");
+    if (key == "ShadowTexelsPerPixel") return pick("", "", "2.5");
+    if (key == "MinShadowResolution") return pick("", "", "128");
     return {};
   }
   return {};

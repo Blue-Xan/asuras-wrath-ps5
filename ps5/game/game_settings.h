@@ -25,6 +25,7 @@ struct GameSettings {
   AntiAliasing anti_aliasing = AntiAliasing::kMsaa;
   bool show_frame_rate = false;
   int anisotropy = 0;
+  bool sharp_interface = true;
   bool motion_blur = true;
   bool speed_blur = true;
   bool depth_of_field = true;

@@ -1,10 +1,11 @@
 // SPDX-License-Identifier: GPL-3.0-only
 #include "easing.h"
+#include "common/file_io.h"
 #include "theme.h"
 
 #include <algorithm>
 #include <cstdlib>
-#include <fstream>
+#include <sstream>
 
 #include <rex/logging.h>
 
@@ -36,15 +37,22 @@ bool SetField(Theme& theme, const std::string& key, const std::string& value) {
   const std::map<std::string, ImU32*> colors = {{"ink", &theme.ink},
                                                 {"quiet", &theme.quiet},
                                                 {"accent", &theme.accent},
-                                                {"heat", &theme.heat},
+                                                {"glass", &theme.glass},
+                                                {"rim", &theme.rim},
                                                 {"shade", &theme.shade}};
   const std::map<std::string, std::string*> texts = {
-      {"name", &theme.name}, {"text_font", &theme.text_font}, {"bold_font", &theme.bold_font}};
+      {"name", &theme.name}, {"brand", &theme.brand},
+      {"reflection", &theme.reflection}, {"original", &theme.original}, {"result", &theme.result},
+      {"text_font", &theme.text_font}, {"bold_font", &theme.bold_font}};
   if (const auto color = colors.find(key); color != colors.end()) {
     return ParseColor(value, color->second);
   }
   if (const auto text = texts.find(key); text != texts.end()) {
     *text->second = value;
+    return true;
+  }
+  if (key == "cut") {
+    theme.cut = std::clamp(std::strtof(value.c_str(), nullptr), -108.0f, 108.0f);
     return true;
   }
   if (key == "embers") {
@@ -62,11 +70,12 @@ bool SetField(Theme& theme, const std::string& key, const std::string& value) {
 
 bool Theme::Load(const std::filesystem::path& from, std::string* error) {
   folder = from;
-  std::ifstream in(from / "theme.ini");
-  if (!in) {
+  const auto data = ReadWholeFile(from / "theme.ini");
+  if (data.empty()) {
     *error = "no theme.ini in " + from.string();
     return false;
   }
+  std::istringstream in(std::string(data.begin(), data.end()));
   for (std::string line; std::getline(in, line);) {
     line = Trim(line);
     if (line.empty() || line[0] == ';')

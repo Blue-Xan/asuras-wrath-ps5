@@ -18,7 +18,7 @@ namespace {
 constexpr auto kRunningPollInterval = std::chrono::milliseconds(120);
 constexpr auto kIdlePollInterval = std::chrono::milliseconds(600);
 constexpr const char* kStorageFull =
-    "The console's storage is full. The PS5 keeps about 80 GB of its storage for itself. Delete "
+    "The console's storage is full. The PS5 keeps about 86 GB of its storage for itself. Delete "
     "something you don't need and try again.";
 constexpr auto kLongestPollGap = std::chrono::seconds(5);
 constexpr auto kHelperStartTimeout = std::chrono::seconds(20);
@@ -191,6 +191,10 @@ void InstallClient::FollowRunningHelper() {
   if (error || fs::file_time_type::clock::now() - written > kHeartbeatTimeout)
     return;
   job_id_ = recomp::TextValue(status, protocol::status::kId);
+  const auto job = recomp::ReadKeyValues(File(protocol::kJobFile));
+  if (recomp::TextValue(job, protocol::job::kId) == job_id_ &&
+      recomp::TextValue(job, protocol::job::kTask) == "install_textures")
+    stop_question_ = "Stop here? You can resume later.";
   running_ = true;
   last_heartbeat_at_ = Clock::now();
   shown_.state = InstallStatus::State::kRunning;
@@ -229,7 +233,7 @@ void InstallClient::Poll(Clock::time_point now) {
       !helper_started_.get();
   if (refused || now - last_heartbeat_at_ > (answered ? kHeartbeatTimeout : kHelperStartTimeout)) {
     Cancel();
-    return Fail(answered ? "The install helper stopped answering. Try again."
+    return Fail(answered ? kHelperStopped
                          : "The install helper did not start. Is an ELF loader running on the "
                            "console (port 9021)? A firmware newer than 14.42 needs an "
                            "updated helper.");
@@ -273,8 +277,9 @@ void InstallClient::ShowProgress(const recomp::KeyValues& status) {
     return;
   }
   shown_.progress = FormatBytes(done) + " of " + FormatBytes(total);
-  if (speed > kSlowestMeaningfulSpeed) {
-    shown_.progress += ", " + FormatBytes(speed) + "/s, " + TimeLeft((total - done) / speed);
+  if (speed > kSlowestMeaningfulSpeed || (speed > 0 && shown_.title == "Downloading 4K textures")) {
+    const auto rate = speed < 1e6 ? std::to_string(int(speed / 1000 + .5)) + " KB" : FormatBytes(speed);
+    shown_.progress += ", " + rate + "/s, " + TimeLeft((total - done) / speed);
   }
 }
 

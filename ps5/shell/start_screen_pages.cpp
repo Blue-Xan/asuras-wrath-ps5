@@ -12,37 +12,34 @@ namespace {
 
 using namespace layout;
 
-constexpr float kHeadingSize = 15;
 constexpr float kMarkerSpeed = 24;
-constexpr float kScrollSpeed = 16;
 
 }  // namespace
 
 StartScreen::Hints StartScreen::DrawHome(const InstallStatus& install, const Pad& pressed) {
   using State = InstallStatus::State;
-  constexpr float kLogoWidth = 470, kActionY = 392, kActionHeight = 62, kNoteWrap = 400;
-  const float logo_aspect = canvas_.PictureAspect("logo");
-  if (logo_aspect > 0) {
-    canvas_.Image("logo", ImVec2(kLeft - 14, 118), ImVec2(kLogoWidth, kLogoWidth / logo_aspect));
-  }
   if (install.state == State::kRunning)
     return DrawInstallProgress(install, pressed);
-  confirming_ = false;
-
   const Theme& theme = canvas_.theme();
-
   const bool installed = install.state == State::kInstalled;
   const bool available = installed ? play_problem_.empty() : install.state != State::kNothingFound;
   const std::string action = installed ? "play" : "install";
-  DrawMarker(kLeft - 10, kActionY - 4, 72);
-  canvas_.Image(action, ImVec2(kLeft + 26, kActionY),
-                ImVec2(kActionHeight * canvas_.PictureAspect(action), kActionHeight),
-                available ? 1 : 0.45f);
   std::string note = install.problem.empty() ? install.message : install.problem;
   if (installed)
     note = available ? hooks_.play_note() : play_problem_;
-  canvas_.Text(canvas_.text_font(), 17, ImVec2(kLeft + 30, kActionY + 78),
-               installed && available ? theme.quiet : theme.ink, note, kNoteWrap);
+  if (installed && !install.problem.empty())
+    note += "\n" + install.problem;
+  const float height = 99;
+  const float wrap = kRight - kLeft;
+  const float extra = std::max(0.0f, Canvas::Measure(canvas_.text_font(), 21, note, wrap).y - 42);
+  const float y = 439 - extra;
+  if (page_ && available)
+    canvas_.Image("slash", ImVec2(kLeft - 35, y), ImVec2(25, height));
+  canvas_.Image(action, ImVec2(kLeft - 5, y), ImVec2(height * canvas_.PictureAspect(action), height),
+                available ? 0.77f + 0.23f * SmoothStep(page_focus_) : 0.55f);
+  canvas_.Text(canvas_.text_font(), 21, ImVec2(kLeft, y + height + 7), theme.ink, note, wrap);
+  if (installed && available)
+    canvas_.Text(canvas_.text_font(), 21, ImVec2(kLeft, 579), theme.quiet, hooks_.play_hint);
 
   if (pressed.accept && installed && available) {
     leaving_for_game_ = true;
@@ -50,124 +47,236 @@ StartScreen::Hints StartScreen::DrawHome(const InstallStatus& install, const Pad
   }
   if (pressed.accept && available && !installed)
     hooks_.start_install();
-  if (pressed.back)
-    hooks_.quit();
-
-  Hints hints;
-  if (installed && available) {
-    hints.push_back({Button::kCross, "Play"});
-  } else if (available) {
-    hints.push_back({Button::kCross, install.state == State::kFailed ? "Try again" : "Install"});
-  }
-  hints.push_back({Button::kCircle, "Close"});
-  return hints;
+  if (!available)
+    return {};
+  if (installed)
+    return {{Button::kCross, "Play"}};
+  return {{Button::kCross, install.state == State::kFailed ? "Try again" : "Install"}};
 }
 
 StartScreen::Hints StartScreen::DrawInstallProgress(const InstallStatus& install,
                                                     const Pad& pressed) {
-  constexpr float kBarY = 400, kBarWidth = 470, kQuestionY = 504, kQuestionWrap = 440;
   constexpr const char* kStopInstalling =
       "Stop installing? The files copied so far are removed. Your own copy stays.";
-  confirming_ = install.can_stop && confirming_ != pressed.back;
-  if (confirming_ && pressed.accept) {
-    confirming_ = false;
-    hooks_.cancel_install();
+  if (install.can_stop && pressed.back) {
+    stopping_ = true;
+    Ask({.title = "Stop now?",
+         .text = install.stop_question.empty() ? kStopInstalling : install.stop_question,
+         .accept_label = "Stop",
+         .decline_label = "Keep going",
+         .on_accept = [this](const auto&) { hooks_.cancel_install(); }}, 0.15f);
   }
-  DrawProgressBar(ImVec2(kLeft, kBarY), kBarWidth, install);
-  if (!install.can_stop)
-    return {};
-  if (!confirming_)
-    return {{Button::kCircle, "Stop"}};
-  canvas_.Text(canvas_.text_font(), 17, ImVec2(kLeft, kQuestionY), canvas_.theme().ink,
-               install.stop_question.empty() ? kStopInstalling : install.stop_question,
-               kQuestionWrap);
-  return {{Button::kCross, "Stop"}, {Button::kCircle, "Keep going"}};
+  DrawProgressBar(ImVec2(kLeft, 425), 715, install);
+  Hints hints;
+  if (install.compare && std::any_of(tabs_.begin(), tabs_.end(), [this](const Tab& tab) {
+        return &tab != &tabs_[painting_] && canvas_.HasPicture(tab.background);
+      }))
+    hints.push_back({Button::kSquare, "Next painting"});
+  if (install.can_stop)
+    hints.push_back({Button::kCircle, "Stop"});
+  return hints;
 }
 
 StartScreen::Hints StartScreen::DrawItems(const Tab& tab, const InstallStatus& install,
                                           const Pad& pressed) {
-  constexpr float kRowHeight = 40, kHeadingHeight = 30, kSectionGap = 16;
-  constexpr float kProgressY = 552, kProgressWidth = 640;
   const std::vector<Item> items = tab.items();
   if (items.empty())
     return {};
   MoveSelection(int(items.size()), pressed);
-
-  const Theme& theme = canvas_.theme();
-  float y = kPageTop;
+  const auto& theme = canvas_.theme();
+  const bool grouped = !items.front().heading.empty();
+  const float x = grouped ? kLeft + 134 : kLeft;
+  const float step = grouped ? 59 : 82;
+  float y = grouped ? 44 : kPageTop;
   for (size_t i = 0; i < items.size(); ++i) {
     const Item& item = items[i];
-    if (!item.heading.empty()) {
-      if (i > 0)
-        y += kSectionGap;
-      canvas_.Text(canvas_.bold_font(), kHeadingSize, ImVec2(kLeft, y), theme.accent, item.heading);
-      y += kHeadingHeight;
-    }
-    DrawRowLabel(item.label, y, int(i) == selected_);
-    canvas_.Text(canvas_.text_font(), 17, ImVec2(kValueColumn + 80, y + 2),
-                 item.highlighted ? theme.accent : theme.quiet, item.state);
-    y += kRowHeight;
-  }
-  if (install.state == InstallStatus::State::kRunning) {
-    DrawProgressBar(ImVec2(kLeft, kProgressY), kProgressWidth, install);
-  } else if (!install.problem.empty()) {
-    canvas_.Text(canvas_.text_font(), 17, ImVec2(kLeft, kProgressY), theme.ink, install.problem,
-                 kProgressWidth);
+    const bool active = page_ && int(i) == selected_;
+    if (!item.heading.empty())
+      canvas_.Text(canvas_.bold_font(), 21, ImVec2(kLeft, y + 4), theme.accent, item.heading);
+    if (active)
+      DrawMarker(x - 22, y - 2, 36);
+    canvas_.Text(active ? canvas_.bold_font() : canvas_.text_font(), 27, ImVec2(x, y),
+                 active ? theme.ink : theme.quiet, item.label);
+    const float right = kRight - Canvas::Measure(canvas_.text_font(), 26, item.state).x;
+    canvas_.Text(canvas_.text_font(), 26, ImVec2(right, y + 1),
+                 item.highlighted ? theme.accent : theme.ink, item.state);
+    y += step;
   }
 
-  const Item& item = items[size_t(selected_)];
-  if (!item.action) {
-    confirming_ = false;
-    DrawHelp(item.label, item.help);
+  if (install.state == InstallStatus::State::kRunning && grouped) {
+    DrawProgressBar(ImVec2(kLeft, 514), kRight - kLeft, install);
     return {};
   }
-  if (pressed.accept) {
-    const bool confirmed = item.confirmation.empty() || confirming_;
-    confirming_ = !confirmed;
-    if (confirmed)
-      item.action();
+  const Item& item = items[size_t(selected_)];
+  Hints hints;
+  constexpr float width = kRight - kLeft;
+  const float help = grouped ? y + 3 : 382;
+  const float end = item.room.empty() ? 632 : 598;
+  const bool more = Canvas::Measure(canvas_.text_font(), 22, item.help, width).y > end - help;
+  canvas_.list()->PushClipRect(ImVec2(kLeft - 2, help), ImVec2(kRight + 2, end), true);
+  canvas_.Text(canvas_.text_font(), 22, ImVec2(kLeft, help), theme.ink, item.help, width);
+  canvas_.list()->PopClipRect();
+  canvas_.Text(canvas_.bold_font(), 21, ImVec2(kLeft, end + 5), theme.accent, item.room, width);
+  if (more && !item.secondary.run) {
+    hints.push_back({Button::kSquare, "Details"});
+    if (pressed.reset) {
+      Ask({.title = item.label, .text = item.help, .accept_label = "OK"}, 0.15f);
+      return hints;
+    }
   }
-  DrawHelp(item.label, confirming_ ? item.confirmation : item.help);
-  return {{Button::kCross, item.action_label}};
+  if (item.action)
+    hints.push_back({Button::kCross, item.action_label});
+  if (item.secondary.run)
+    hints.push_back({Button::kSquare, item.secondary.label});
+  const bool second = pressed.reset && item.secondary.run;
+  const auto& action = second ? item.secondary.run : item.action;
+  if (action && (second || pressed.accept)) {
+    const auto& label = second ? item.secondary.label : item.action_label;
+    const auto& confirm = second ? item.secondary.confirmation : item.confirmation;
+    if (confirm.empty()) {
+      action();
+    } else {
+      Ask({.title = label + "?", .text = confirm,
+           .accept_label = label, .decline_label = "Cancel",
+           .on_accept = [action](const auto&) { action(); }}, 0.15f);
+    }
+  }
+  return hints;
 }
 
-StartScreen::Hints StartScreen::DrawSettings(Tab& tab, const Pad& pressed, float dt) {
-  constexpr float kRowHeight = 37, kFirstHeading = 30, kNextHeading = 46, kViewHeight = 496;
+namespace {
+
+struct Group {
+  size_t first;
+  size_t count;
+};
+
+std::vector<Group> Groups(const std::vector<Setting>& settings) {
+  std::vector<Group> groups;
+  for (size_t i = 0; i < settings.size(); ++i) {
+    if (i == 0 || !settings[i].heading.empty())
+      groups.push_back({i, 0});
+    ++groups.back().count;
+  }
+  return groups;
+}
+
+void DrawChoices(Canvas& canvas, const Setting& setting, float x, float y, float width, bool quick) {
+  const auto& theme = canvas.theme();
+  const auto& current = setting.choices[size_t(setting.chosen)];
+  const float size = quick ? 19 : 24;
+  float at = x;
+  for (const auto& choice : setting.choices) {
+    const bool chosen = &choice == &current;
+    ImFont* font = chosen ? canvas.bold_font() : canvas.text_font();
+    const float length = Canvas::Measure(font, size, choice.label).x;
+    if (at + length > x + width) {
+      y += size + 11;
+      at = x;
+    }
+    canvas.Text(font, size, ImVec2(at, y), chosen ? theme.accent : theme.quiet, choice.label);
+    if (chosen) {
+      canvas.list()->AddRectFilled(ImVec2(at, y + size + 3), ImVec2(at + length, y + size + 5),
+                                   theme.accent);
+    }
+    at += length + (quick ? 16 : 28);
+  }
+  canvas.Text(canvas.text_font(), quick ? 19 : 21, ImVec2(x, y + size + (quick ? 19 : 27)),
+              theme.ink, current.help.empty() ? setting.help : current.help, width);
+}
+
+}  // namespace
+
+void SettingPage::Move(std::vector<Setting>& settings, const Pad& pressed, bool quick) {
+  const auto groups = Groups(settings);
+  if (groups.empty())
+    return;
+  const int step = int(pressed.down) - int(pressed.up);
+  const int jump = int(pressed.next_tab) - int(pressed.previous_tab);
+  if (!editing || (quick && jump)) {
+    group = size_t((int(group) + (quick ? jump : step) + int(groups.size())) % int(groups.size()));
+    row = 0;
+    editing = quick || pressed.right || pressed.accept;
+    return;
+  }
+  if (!quick && pressed.up && row == 0) {
+    editing = false;
+    return;
+  }
+  const int count = int(groups[group].count);
+  row = size_t((int(row) + step + count) % count);
+  auto& setting = settings[groups[group].first + row];
+  if (!setting.choices.empty())
+    ChangeSetting(setting, pressed);
+}
+
+void SettingPage::Draw(Canvas& canvas, const std::vector<Setting>& settings, bool quick,
+                       bool focused) const {
+  const auto groups = Groups(settings);
+  if (groups.empty())
+    return;
+  const auto& theme = canvas.theme();
+  const auto [first, count] = groups[group];
+  const float left = quick ? 54 : kLeft;
+  const float right = quick ? 518 : kRight;
+  const float x = quick ? left : 657;
+  const float top = quick ? 110 : kPageTop;
+  const auto restart = [](const Setting& setting) {
+    return !setting.live || (!setting.choices.empty() && setting.choices[size_t(setting.chosen)].restart);
+  };
+  const auto begin = settings.begin() + first;
+  const float notes = 19 * float(std::count_if(begin, begin + count, restart));
+  const float step = std::min(quick ? 55.0f : 64.0f, ((quick ? 331.0f : 380.0f) - notes) / float(count));
+  if (quick) {
+    canvas.ButtonIcon(Button::kL1, left, 61);
+    canvas.ButtonIcon(Button::kR1, left + 46, 61);
+    canvas.Text(canvas.bold_font(), 32, ImVec2(left + 103, 40), theme.ink, settings[first].heading);
+  } else {
+    for (size_t i = 0; i < groups.size(); ++i) {
+      const bool chosen = group == i;
+      const float y = top + float(i) * 64;
+      const auto& name = settings[groups[i].first].heading;
+      canvas.Text(chosen ? canvas.bold_font() : canvas.text_font(), 28, ImVec2(left, y),
+                  chosen ? theme.accent : theme.quiet, name);
+      if (chosen && focused && !editing)
+        canvas.Image("slash", ImVec2(left - 23, y - 2), ImVec2(12, 39));
+    }
+  }
+  float next = top;
+  for (size_t i = 0; i < count; ++i) {
+    const auto& setting = settings[first + i];
+    if (setting.choices.empty())
+      continue;
+    const auto& choice = setting.choices[size_t(setting.chosen)];
+    const bool active = focused && editing && i == row;
+    ImFont* font = active ? canvas.bold_font() : canvas.text_font();
+    const float y = next;
+    next += step + (restart(setting) ? 19 : 0);
+    constexpr float size = 26;
+    const float width = Canvas::Measure(font, size, choice.label).x;
+    const ImU32 text = active ? theme.ink : theme.quiet;
+    canvas.Text(font, size, ImVec2(x, y), text, setting.label);
+    canvas.Text(font, size, ImVec2(right - width, y), active ? theme.accent : text, choice.label);
+    if (restart(setting))
+      canvas.Text(canvas.text_font(), 19, ImVec2(x, y + size + 1), theme.quiet, "Needs a restart");
+    if (active && quick) {
+      canvas.list()->AddLine(ImVec2(x - 17, y + 26), ImVec2(x - 12, y + 2), theme.accent, 3);
+    } else if (active) {
+      canvas.Image("slash", ImVec2(x - 21, y - 3), ImVec2(11, 36));
+    }
+  }
+  if (focused && editing && !settings[first + row].choices.empty())
+    DrawChoices(canvas, settings[first + row], left, quick ? 448 : 486, right - left, quick);
+}
+
+StartScreen::Hints StartScreen::DrawSettings(Tab& tab, const Pad& pressed) {
   if (tab.settings.empty())
     return {};
-  MoveSelection(int(tab.settings.size()), pressed);
-  ChangeSetting(tab.settings[size_t(selected_)], pressed);
-
-  std::vector<float> row_y;
-  float height = 0;
-  for (const Setting& setting : tab.settings) {
-    if (!setting.heading.empty())
-      height += row_y.empty() ? kFirstHeading : kNextHeading;
-    row_y.push_back(height);
-    height += kRowHeight;
-  }
-  const float furthest = std::max(0.0f, height - kViewHeight);
-  const float wanted = row_y[size_t(selected_)] - kViewHeight * 0.55f;
-  scroll_ = Approach(scroll_, std::clamp(wanted, 0.0f, furthest), kScrollSpeed, dt);
-
-  canvas_.list()->PushClipRect(ImVec2(0, kHeaderLine + 8),
-                               ImVec2(kHelpColumn - 30, kFooterLine - 14), true);
-  for (size_t i = 0; i < tab.settings.size(); ++i) {
-    const Setting& setting = tab.settings[i];
-    const float y = kPageTop + row_y[i] - scroll_;
-    if (!setting.heading.empty()) {
-      canvas_.Text(canvas_.bold_font(), kHeadingSize, ImVec2(kLeft, y - 29), canvas_.theme().accent,
-                   setting.heading);
-    }
-    const bool selected = int(i) == selected_;
-    DrawRowLabel(setting.label, y, selected);
-    DrawSettingValue(setting, y, selected);
-  }
-  canvas_.list()->PopClipRect();
-
-  const Setting& setting = tab.settings[size_t(selected_)];
-  const std::string& choice_help = setting.choices[size_t(setting.chosen)].help;
-  DrawHelp(setting.label, choice_help.empty() ? setting.help : choice_help);
+  if (page_)
+    settings_.Move(tab.settings, pressed, false);
+  settings_.Draw(canvas_, tab.settings, false, page_);
+  if (!settings_.editing)
+    return {{Button::kCross, "Choose group"}};
   return {{Button::kCross, "Change"}, {Button::kSquare, "Recommended"}};
 }
 
@@ -184,82 +293,56 @@ void ChangeSetting(Setting& setting, const Pad& pressed) {
   setting.on_change(chosen);
 }
 
-void StartScreen::DrawSettingValue(const Setting& setting, float y, bool selected) {
-  constexpr float kTextSize = 18, kArrowWidth = 9, kArrowHalfHeight = 6;
-  const Theme& theme = canvas_.theme();
-  const std::string& value = setting.choices[size_t(setting.chosen)].label;
-  canvas_.Text(selected ? canvas_.bold_font() : canvas_.text_font(), kTextSize,
-               ImVec2(kValueColumn + 22, y + 1), selected ? theme.accent : theme.quiet, value);
-  if (!selected)
-    return;
-
-  const auto arrow = [&](float tip, float base, bool enabled) {
-    const float middle = y + 12;
-    const ImVec2 upper(base, middle - kArrowHalfHeight), lower(base, middle + kArrowHalfHeight);
-    canvas_.list()->AddTriangleFilled(ImVec2(tip, middle), upper, lower,
-                                      WithAlpha(theme.heat, enabled ? 1 : 0.25f));
-  };
-  const float end = kValueColumn + 34 + Canvas::Measure(canvas_.bold_font(), kTextSize, value).x;
-  arrow(kValueColumn, kValueColumn + kArrowWidth, setting.chosen > 0);
-  arrow(end + kArrowWidth, end, setting.chosen + 1 < int(setting.choices.size()));
-}
-
 StartScreen::Hints StartScreen::DrawCredits(const Tab& tab, const Pad& pressed, float dt) {
-  constexpr float kContributionColumn = 400, kWrap = 600, kTextSize = 17;
-  constexpr float kTop = kHeaderLine + 8, kBottom = kFooterLine - 10;
-  constexpr float kRollSpeed = 24, kStickSpeed = 420, kPauseSeconds = 3;
-
-  std::vector<float> row_y;
+  constexpr float column = 717, names = column - kLeft - 28, descriptions = kRight - column;
+  constexpr float top = 52, bottom = kFooterLine - 26;
+  constexpr float drift = 15, manual = 365;
+  const auto& theme = canvas_.theme();
+  std::vector<float> rows;
   float height = 0;
-  for (const Credit& credit : tab.credits) {
-    if (credit.is_heading() && !row_y.empty())
-      height += 34;
-    row_y.push_back(height);
-    const float text_height =
-        Canvas::Measure(canvas_.text_font(), kTextSize, credit.contribution, kWrap).y;
-    height += credit.is_heading() ? 40 : std::max(33.0f, text_height + 13);
-  }
-
-  if (presses_.held().up || presses_.held().down) {
-    scroll_ += (presses_.held().down ? kStickSpeed : -kStickSpeed) * dt;
-    credits_pause_ = 0;
-  } else {
-    credits_pause_ += dt;
-    if (credits_pause_ > kPauseSeconds)
-      scroll_ += kRollSpeed * dt;
-  }
-  scroll_ = std::clamp(scroll_, 0.0f, std::max(0.0f, height - (kBottom - kPageTop) + 30));
-
-  const Theme& theme = canvas_.theme();
-  canvas_.list()->PushClipRect(ImVec2(0, kTop), ImVec2(kScreenWidth, kBottom), true);
-  for (size_t i = 0; i < tab.credits.size(); ++i) {
-    const Credit& credit = tab.credits[i];
-    const float y = kPageTop + row_y[i] - scroll_;
-    if (y < kTop - 80 || y > kBottom)
-      continue;
-    const float alpha = SmoothStep((y - kTop + 6) / 34) * SmoothStep((kBottom - 8 - y) / 44);
+  for (const auto& credit : tab.credits) {
+    if (credit.is_heading() && !rows.empty())
+      height += 33;
+    rows.push_back(height);
     if (credit.is_heading()) {
-      canvas_.Text(canvas_.bold_font(), 24, ImVec2(kLeft, y), WithAlpha(theme.accent, alpha),
-                   credit.name);
+      height += Canvas::Measure(canvas_.bold_font(), 28, credit.name, kRight - kLeft).y + 24;
     } else {
-      canvas_.Text(canvas_.bold_font(), 19, ImVec2(kLeft, y), WithAlpha(theme.ink, alpha),
-                   credit.name);
-      canvas_.Text(canvas_.text_font(), kTextSize, ImVec2(kContributionColumn, y + 2),
-                   WithAlpha(theme.quiet, alpha), credit.contribution, kWrap);
+      const float name = Canvas::Measure(canvas_.bold_font(), 23, credit.name, names).y;
+      const float role = Canvas::Measure(canvas_.text_font(), 21, credit.contribution, descriptions).y;
+      height += std::max(name, role) + 20;
+    }
+  }
+  const Pad held = presses_.held();
+  if (page_ && (held.up || held.down)) {
+    credits_stopped_ = true;
+    scroll_ += (int(held.down) - int(held.up)) * manual * dt;
+  } else if (page_) {
+    if (pressed.accept)
+      credits_stopped_ = !credits_stopped_;
+    if (!credits_stopped_)
+      scroll_ += drift * dt;
+  }
+  const float limit = std::max(0.0f, height - (bottom - kPageTop));
+  scroll_ = std::clamp(scroll_, 0.0f, limit);
+  canvas_.list()->PushClipRect(ImVec2(kLeft - 2, top), ImVec2(kRight + 2, bottom), true);
+  for (size_t i = 0; i < tab.credits.size(); ++i) {
+    const auto& credit = tab.credits[i];
+    const float y = kPageTop + rows[i] - scroll_;
+    if (y >= bottom)
+      break;
+    if (i + 1 < rows.size() && kPageTop + rows[i + 1] - scroll_ < top)
+      continue;
+    if (credit.is_heading()) {
+      canvas_.Text(canvas_.bold_font(), 28, ImVec2(kLeft, y), theme.accent, credit.name,
+                   kRight - kLeft);
+    } else {
+      canvas_.Text(canvas_.bold_font(), 23, ImVec2(kLeft, y), theme.ink, credit.name, names);
+      canvas_.Text(canvas_.text_font(), 21, ImVec2(column, y + 1), theme.quiet, credit.contribution,
+                   descriptions);
     }
   }
   canvas_.list()->PopClipRect();
-  return {};
-}
-
-void StartScreen::DrawRowLabel(const std::string& label, float y, bool selected) {
-  const ImU32 ink = canvas_.theme().ink;
-  if (selected) {
-    DrawMarker(kLeft - 20, y - 2, 32);
-    canvas_.Text(canvas_.bold_font(), 20, ImVec2(kLeft + 4, y), ink, label);
-  } else {
-    canvas_.Text(canvas_.text_font(), 18, ImVec2(kLeft, y + 1), WithAlpha(ink, 0.80f), label);
-  }
+  return {{Button::kCross, credits_stopped_ ? "Resume" : "Pause"}};
 }
 
 void StartScreen::DrawMarker(float x, float y, float height) {
@@ -269,7 +352,7 @@ void StartScreen::DrawMarker(float x, float y, float height) {
 }
 
 void StartScreen::DrawProgressBar(ImVec2 position, float width, const InstallStatus& install) {
-  constexpr float kTextSize = 17, kBarHeight = 34, kBarY = 25, kDetailY = 65;
+  constexpr float kTextSize = 26, kBarHeight = 45, kBarY = 40, kDetailY = 94;
   const Theme& theme = canvas_.theme();
   char percent[8];
   std::snprintf(percent, sizeof percent, "%d%%", int(Clamp01(float(install.fraction)) * 100));
@@ -279,23 +362,9 @@ void StartScreen::DrawProgressBar(ImVec2 position, float width, const InstallSta
                ImVec2(position.x + width - percent_width, position.y), theme.accent, percent);
   const ImVec2 bar(position.x - 6, position.y + kBarY), size(width + 12, kBarHeight);
   canvas_.Image("gauge", bar, size, 0.92f);
-  canvas_.RevealedImage("gauge_fill", bar, size, shown_fraction_, time_);
-  canvas_.Text(canvas_.text_font(), 15, ImVec2(position.x, position.y + kDetailY), theme.quiet,
+  canvas_.RevealedImage("gauge_fill", bar, size, shown_fraction_);
+  canvas_.Text(canvas_.text_font(), 20, ImVec2(position.x, position.y + kDetailY), theme.quiet,
                install.progress);
-}
-
-void StartScreen::DrawHelp(const std::string& title, const std::string& text) {
-  if (text.empty())
-    return;
-  constexpr float kTitleSize = 18, kTextSize = 16, kWidth = kRight - kHelpColumn;
-  const Theme& theme = canvas_.theme();
-  canvas_.list()->AddRectFilled(ImVec2(kHelpColumn - 22, kPageTop + 4),
-                                ImVec2(kHelpColumn - 21, 560), WithAlpha(theme.ink, 0.28f));
-  canvas_.Text(canvas_.bold_font(), kTitleSize, ImVec2(kHelpColumn, kPageTop + 2), theme.accent,
-               title, kWidth);
-  const float title_height = Canvas::Measure(canvas_.bold_font(), kTitleSize, title, kWidth).y;
-  canvas_.Text(canvas_.text_font(), kTextSize, ImVec2(kHelpColumn, kPageTop + 12 + title_height),
-               theme.ink, text, kWidth);
 }
 
 }  // namespace recomp::shell

@@ -27,14 +27,11 @@ class QuickMenu final : public rex::ui::ImGuiDialog {
   void OnClose() override;
 
  private:
-  void DrawRow(const Setting& setting, float y, bool selected) const;
-  void DrawFooter() const;
-
   Canvas canvas_;
   std::vector<Setting> settings_;
   Hooks hooks_;
   PressTracker presses_;
-  size_t selected_ = 0;
+  SettingPage page_;
   float shown_ = 0;
   bool closing_ = false;
 };

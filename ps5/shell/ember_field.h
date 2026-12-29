@@ -12,7 +12,7 @@ class EmberField {
  public:
   EmberField(float density, ImU32 color);
 
-  void Draw(ImDrawList* list, float dt);
+  float Draw(ImDrawList* list, float dt, float width, float cut);
 
  private:
   struct Ember {

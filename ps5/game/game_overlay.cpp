@@ -2,6 +2,7 @@
 #include "controller.h"
 #include "engine_settings.h"
 #include "game_overlay.h"
+#include "menu_tabs.h"
 #include "shell/layout.h"
 #include "shell/quick_menu.h"
 #include "ui/fps_counter.h"
@@ -53,7 +54,7 @@ void GameOverlay::OpenSettings(std::vector<recomp::shell::Setting> settings,
                                std::function<void()> closed) {
   new recomp::shell::QuickMenu(
       imgui_drawer_.get(), recomp::shell::Canvas(theme_, fonts_, immediate_drawer_.get()),
-      std::move(settings), {.read_pad = &ReadMenuPad, .closed = std::move(closed)});
+      GroupSettings(std::move(settings)), {.read_pad = &ReadMenuPad, .closed = std::move(closed)});
 }
 
 }  // namespace asura

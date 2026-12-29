@@ -86,6 +86,13 @@ const std::vector<Option>& Options() {
       MakeOption<int>("texture_filtering", "Texture filtering", &S::anisotropy,
                       {{"Original", 0}, {"4x", 4}, {"8x", 8}, {"16x", 16}}, 3,
                       "How sharp the ground and walls stay when seen at an angle."),
+      MakeOption<bool>(
+          "sharp_interface", "Sharp interface", &S::sharp_interface,
+          {{"Off", false, "Use the original menus, letters and button pictures."},
+           {"On", true,
+            "Use menus, lettering and prompts from the installed 4K textures. "
+            "This takes effect the next time you start the game."}},
+          1),
       MakeOption<bool>("motion_blur", "Motion blur", &S::motion_blur,
                        {{"Off", false}, {"On", true}}, 1,
                        "Smears fast movement, as the original does."),
@@ -117,7 +124,7 @@ const std::vector<Option>& Options() {
           "game's own options.",
           "Game"),
       MakeOption<bool>("skip_logos", "Skip logos", &S::skip_logos, {{"Off", false}, {"On", true}},
-                       0, "Goes straight to the title screen when the game starts."),
+                       1, "Goes straight to the title screen when the game starts."),
       MakeOption<bool>(
           "cutscene_bars", "Cutscene bars", &S::cutscene_bars,
           {{"Original", true}, {"Removed", false}}, 0,

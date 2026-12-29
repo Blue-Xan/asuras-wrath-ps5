@@ -75,6 +75,10 @@ File File::OpenForReading(const std::filesystem::path& path) {
   return File(open(path.c_str(), O_RDONLY));
 }
 
+File File::OpenForAppending(const std::filesystem::path& path) {
+  return File(open(path.c_str(), O_WRONLY | O_APPEND | O_NOFOLLOW));
+}
+
 File File::Create(const std::filesystem::path& path) {
   return File(open(path.c_str(), O_WRONLY | O_CREAT | O_TRUNC, 0666));
 }
@@ -159,19 +163,30 @@ bool CopyTree(const std::filesystem::path& from, const std::filesystem::path& to
   return CopyFileDurably(from, to);
 }
 
+// A full drive refuses new files, but a small file can still change its contents.
+static bool Overwrite(const std::filesystem::path& path, const void* data, size_t size) {
+  const int descriptor = open(path.c_str(), O_WRONLY | O_NOFOLLOW);
+  if (descriptor < 0)
+    return false;
+  const bool written = pwrite(descriptor, data, size, 0) == ssize_t(size) &&
+                       ftruncate(descriptor, off_t(size)) == 0;
+  return close(descriptor) == 0 && written;
+}
+
 bool ReplaceFile(const std::filesystem::path& path, const void* data, size_t size,
                  Durability durability) {
+  const bool overwrite = durability == Durability::kBestEffort;
   std::filesystem::path temporary = path;
   temporary += ".part";
   File file = File::Create(temporary);
   if (!file.is_open())
-    return false;
+    return overwrite && Overwrite(path, data, size);
   const bool written =
       file.Write(data, size) && (durability == Durability::kBestEffort || file.Flush());
   std::error_code error;
   if (!file.Close() || !written) {
     std::filesystem::remove(temporary, error);
-    return false;
+    return overwrite && Overwrite(path, data, size);
   }
   std::filesystem::rename(temporary, path, error);
   return !error;

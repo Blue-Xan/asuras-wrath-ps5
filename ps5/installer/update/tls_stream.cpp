@@ -134,6 +134,14 @@ TlsStream::Status TlsStream::OpenSocket(const std::string& host, const std::stri
     socket_ = socket(AF_INET, SOCK_STREAM, 0);
     if (socket_ < 0 || fcntl(socket_, F_SETFL, fcntl(socket_, F_GETFL, 0) | O_NONBLOCK) != 0)
       return Status::kFailed;
+#ifdef __FreeBSD__
+    // A download of many gigabytes needs a window that fills a fast line. The
+    // system refuses a size above its limit, so ask again for less.
+    for (int size = 4 << 20; size >= 256 << 10; size /= 2) {
+      if (setsockopt(socket_, SOL_SOCKET, SO_RCVBUF, &size, sizeof size) == 0)
+        break;
+    }
+#endif
 #ifdef SO_NOSIGPIPE
     const int on = 1;
     setsockopt(socket_, SOL_SOCKET, SO_NOSIGPIPE, &on, sizeof on);

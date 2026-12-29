@@ -23,7 +23,7 @@ constexpr size_t kBufferSize = 4u << 20;
 constexpr uint64_t kSpareSpace = 2ull << 30;
 constexpr auto kReportInterval = std::chrono::milliseconds(200);
 constexpr const char* kWriteProblem =
-    "The console's storage is full, or a file could not be written. The PS5 keeps about 80 GB of "
+    "The console's storage is full, or a file could not be written. The PS5 keeps about 86 GB of "
     "its storage for itself. Delete something you don't need and try again.";
 
 class SpeedMeter {
@@ -113,6 +113,7 @@ void InstallJob::StartStage(const std::string& title, uint64_t bytes) {
   std::lock_guard lock(mutex_);
   title_ = title;
   bytes_done_ = 0;
+  bytes_saved_ = 0;
   bytes_total_ = bytes;
   started_ = Clock::now();
 }
@@ -129,6 +130,11 @@ void InstallJob::Fail(const std::string& problem) {
   if (problem_.empty())
     problem_ = problem;
   failed_ = true;
+}
+
+void InstallJob::Rename(const std::string& title) {
+  std::lock_guard lock(mutex_);
+  title_ = title;
 }
 
 bool InstallJob::BeginFinishing() {
@@ -169,10 +175,10 @@ void InstallJob::ReportUntilFinished() {
     } else if (last_report) {
       std::this_thread::sleep_for(kReportInterval);
     }
-    const uint64_t done = bytes_done_;
-    uint64_t bytes_per_second = speed.Update(done);
+    const uint64_t saved = bytes_saved_, done = std::max(saved, bytes_done_.load());
+    uint64_t bytes_per_second = speed.Update(done - saved);
     if (finishing_)
-      bytes_per_second = uint64_t(double(done) / copy_seconds_);
+      bytes_per_second = uint64_t(double(done - saved) / copy_seconds_);
     const bool written =
         WriteKeyValues(folder_ / kStatusFile,
                        {{status::kId, id_},

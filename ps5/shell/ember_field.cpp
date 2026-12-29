@@ -4,6 +4,7 @@
 #include "layout.h"
 #include "theme.h"
 
+#include <algorithm>
 #include <cmath>
 
 namespace recomp::shell {
@@ -46,7 +47,8 @@ EmberField::Ember EmberField::Spawn(float age) {
   return ember;
 }
 
-void EmberField::Draw(ImDrawList* list, float dt) {
+float EmberField::Draw(ImDrawList* list, float dt, float width, float cut) {
+  float light = 0;
   for (Ember& ember : embers_) {
     ember.age += dt;
     ember.x += (ember.velocity_x + kSway * std::sin(ember.angle * 2)) * dt;
@@ -58,6 +60,8 @@ void EmberField::Draw(ImDrawList* list, float dt) {
 
     float alpha = SmoothStep(ember.age / kFadeInSeconds) *
                   SmoothStep((ember.lifetime - ember.age) / kFadeOutSeconds);
+    const float edge = width + cut * (0.5f - ember.y / layout::kScreenHeight);
+    light = std::max(light, alpha * Clamp01(1 - std::abs(ember.x - edge) / 14));
     if (ember.x < kReadingColumnEnd)
       alpha *= kReadingColumnAlpha;
 
@@ -74,6 +78,7 @@ void EmberField::Draw(ImDrawList* list, float dt) {
     diamond(length, width, WithAlpha(color_, 0.9f));
     diamond(length / 2, width / 2, kCoreColor);
   }
+  return light;
 }
 
 }  // namespace recomp::shell

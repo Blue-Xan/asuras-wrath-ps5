@@ -262,8 +262,7 @@ RenderTarget* RenderTargetPool::GetColor(VkCommandBuffer cmd, uint32_t base_tile
             on_work_twin_.insert(hash);
           }
         }
-        *convert_from = o;
-        FlushClears(cmd, *o);
+        *convert_from = o;  // flushed by the conversion if it reads the image
       }
     }
   }
@@ -618,15 +617,16 @@ void RenderTargetPool::FlushClears(VkCommandBuffer cmd, RenderTarget& rt) {
   const auto& dfn = device_->functions();
   const bool is_depth = rt.key.cls == RtClass::kDepth;
   GpuStep step(is_depth ? "clearing a depth render target" : "clearing a color render target");
-  if (is_depth) {
-    TransitionImage(device_, cmd, rt.image, VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL,
-                    kDepthAttachmentStage, kDepthAttachmentAccess);
-  } else {
-    TransitionImage(device_, cmd, rt.image, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,
-                    kColorAttachmentStage, kColorAttachmentAccess);
-  }
   // One rendering instance per run of clears through the same view.
   for (size_t begin = 0; begin < rt.pending_clears.size();) {
+    // Order writes even when successive clears use different views.
+    if (is_depth) {
+      TransitionImage(device_, cmd, rt.image, VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL,
+                      kDepthAttachmentStage, kDepthAttachmentAccess);
+    } else {
+      TransitionImage(device_, cmd, rt.image, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,
+                      kColorAttachmentStage, kColorAttachmentAccess);
+    }
     const VkImageView view = rt.pending_clears[begin].view;
     size_t end = begin;
     int64_t x0 = INT64_MAX, y0 = INT64_MAX, x1 = INT64_MIN, y1 = INT64_MIN;
@@ -799,7 +799,7 @@ void RenderTargetPool::ClearDepth(VkCommandBuffer cmd, RenderTarget& rt,
                                  ? xenos::Float20e4To32(depth24) * 0.5f
                                  : xenos::UNorm24To32(depth24);
   value.depthStencil.stencil = clear_value & 0xFF;
-  ClearAttachment(cmd, rt, GetView(rt, depth_format_), rect, value);
+  ClearAttachment(cmd, rt, GetView(rt, depth_format_), rect, value, 0, /*defer=*/true);
 }
 
 // --- ResolvedSurfaces --------------------------------------------------------

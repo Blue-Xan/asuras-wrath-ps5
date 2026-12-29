@@ -12,6 +12,7 @@
 #include "game/matinee_curves.h"
 #include "game/skip_intro.h"
 #include "mantra_renderer/render_scale.h"
+#include "mantra_renderer/texture_replacement_file.h"
 #include "platform/platform.h"
 #include "ps5_pad_input.h"
 
@@ -34,6 +35,8 @@ namespace asura {
 namespace {
 
 constexpr const char* kShaderCache = "/app0/shaders/mantra_shaders.mshc";
+constexpr const char* kTexturePack = "/data/asura/textures";
+constexpr const char* kInterfacePack = "/data/asura/textures/interface";
 constexpr int kOriginalHeight = 720;
 constexpr const char* kNoDisplayDeclaration = "/app0/keep-60-hz";
 
@@ -113,6 +116,8 @@ void ApplyBeforeStart(const GameSettings& settings) {
   }
   game::SetDisplayRate(rex::ui::vulkan::Ps5DisplayRate());
   game::SetCutsceneBarsRemoved(!settings.cutscene_bars);
+  mantra_set_texture_replacements(kTexturePack);
+  mantra_set_interface_replacements(settings.sharp_interface ? kInterfacePack : nullptr);
   rex::cvar::SetFlagByName("user_language", std::to_string(int(settings.language)));
   REXLOG_INFO("draws {}p, shows {}p, at most {} frames per second",
               int(kOriginalHeight * settings.render_scale), DisplayHeight(), settings.frame_rate);
@@ -123,6 +128,7 @@ void ReplaceGameFiles(rex::Runtime* runtime, const GameSettings& settings) {
     game::SkipIntroMovies(runtime);
   game::GraphicsOptions options;
   options.effects_off = EffectsOff(settings);
+  options.quality[game::kShadowQuality] = game::kQualityUltra;
   if (settings.direct_sticks)
     options.stick_deadzone[0] = options.stick_deadzone[1] = 0;
   game::ApplyGraphicsEffects(runtime, options, uint32_t(settings.language));

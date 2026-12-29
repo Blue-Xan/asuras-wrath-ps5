@@ -1,5 +1,7 @@
 #include "texture_cache.h"
 #include "texture_decode_bc.h"
+#include "texture_replacement_file.h"
+#include "texture_replacement_key.h"
 #include "texture_swap.h"
 #include "buffer_cache.h"
 #include "mantra_log.h"
@@ -17,6 +19,7 @@
 #include <string>
 #include <string_view>
 #include <thread>
+#include <utility>
 
 #include <xxhash.h>
 #if defined(__ANDROID__)
@@ -38,11 +41,24 @@ namespace texture_util = rex::graphics::texture_util;
 namespace util = rex::ui::vulkan::util;
 using rex::graphics::FormatInfo;
 
+#if REX_PLATFORM_PS5
+static TextureReporter report_texture_frame;
+void SetTextureReporter(TextureReporter report) {
+  report_texture_frame = report;
+}
+#endif
+
 namespace {
 
 constexpr uint32_t kPhysicalMask = 0x1FFFFFFF;
 constexpr VkPipelineStageFlags kShaderStages =
     VK_PIPELINE_STAGE_VERTEX_SHADER_BIT | VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT;
+
+// Even a tiny strip needs a dedicated image and upload buffer. Bound the
+// queue conservatively until Vulkan gives us the real allocation size.
+uint64_t ReplacementCharge(uint32_t bytes) {
+  return std::max(bytes, 64u << 10);
+}
 
 // How guest blocks become host data. kCopy and kDXT3A keep the guest block
 // grid; the others write one host block per texel.
@@ -372,18 +388,6 @@ void DecodeBlock(Decode decode, bool is_signed, const uint8_t* src, uint8_t* dst
   }
 }
 
-// Xenos 2D tiled offset of block (x, y), as texture_util::GetTiledOffset2D,
-// inlined for the untile loops.
-inline uint32_t TiledOffset2D(uint32_t x, uint32_t y, uint32_t pitch, uint32_t bpb_log2) {
-  pitch = (pitch + 31) & ~31u;
-  const int32_t ix = int32_t(x), iy = int32_t(y);
-  const int32_t macro = ((ix >> 5) + (iy >> 5) * int32_t(pitch >> 5)) << (bpb_log2 + 7);
-  const int32_t micro = ((ix & 7) + ((iy & 0xE) << 2)) << bpb_log2;
-  const int32_t offset = macro + ((micro & ~0xF) << 1) + (micro & 0xF) + ((iy & 1) << 4);
-  return uint32_t(((offset & ~0x1FF) << 3) + ((iy & 16) << 7) + ((offset & 0x1C0) << 2) +
-                  (((((iy & 8) >> 2) + (ix >> 3)) & 3) << 6) + (offset & 0x3F));
-}
-
 // Copies one row of `blocks` guest blocks starting at block (x0, y) out of a
 // 2D-tiled level at `slice` in `source` to `out`, packed. In a tiled row the
 // blocks of each aligned 16-byte run (8 for 1-byte blocks) are contiguous, so
@@ -396,7 +400,7 @@ inline void UntileRow2D(const uint8_t* source, size_t source_size, uint64_t slic
   for (uint32_t x = 0; x < blocks;) {
     const uint32_t sx = x0 + x;
     const uint32_t n = std::min(run - (sx & (run - 1)), blocks - x);
-    const uint64_t offset = slice + TiledOffset2D(sx, y, pitch_blocks, bpb_log2);
+    const uint64_t offset = slice + ReplacementTiledOffset2D(sx, y, pitch_blocks, bpb_log2);
     const uint64_t bytes = uint64_t(n) * bpb;
     if (offset + bytes <= source_size) {
       std::memcpy(out + uint64_t(x) * bpb, source + offset, bytes);
@@ -427,6 +431,10 @@ bool TextureCache::Initialize(const rex::ui::vulkan::VulkanDevice* device, Buffe
     const uint64_t ram = pages > 0 && page_size > 0 ? uint64_t(pages) * uint64_t(page_size) : 0;
     uint64_t budget_mb = ram >= (15ull << 29) ? 1024 : ram >= (11ull << 29) ? 512 : 256;
     std::string source = ram ? fmt::format("{:.1f} GiB RAM", ram / 1073741824.0) : "RAM unknown";
+#elif REX_PLATFORM_PS5
+    // This includes scaled resolve copies. Evict only idle guest images.
+    uint64_t budget_mb = 512;
+    std::string source = "PS5";
 #else
     uint64_t budget_mb = 1024;
     std::string source = "default";
@@ -517,11 +525,19 @@ bool TextureCache::Initialize(const rex::ui::vulkan::VulkanDevice* device, Buffe
     workers_.Start(helpers);
     MANTRA_INFO("textures: {} load helper threads", helpers);
   }
+  replacements_.Start(device);
+  const char* profile = std::getenv("MANTRA_GPU_PROFILE");
+  profile_replacements_ = profile && *profile && *profile != '0';
+#if REX_PLATFORM_PS5
+  if (report_texture_frame) profile_replacements_ = false;
+  texture_frame_ = {};
+#endif
   return true;
 }
 
 void TextureCache::Shutdown() {
   workers_.Stop();
+  replacements_.Stop();
   if (!device_) {
     return;
   }
@@ -535,7 +551,14 @@ void TextureCache::Shutdown() {
   textures_.clear();
   for (auto& retired : retired_images_) DestroyImage(retired.image, retired.memory, retired.views);
   retired_images_.clear();
-  texture_bytes_ = retired_bytes_ = 0;
+  retired_uploads_.clear();
+  texture_bytes_ = retired_bytes_ = resident_bytes_ = pending_bytes_ = 0;
+  staging_bytes_ = replacement_copied_ = replacement_budget_ = 0;
+  wanted_.clear();
+  replacement_frame_ = 1;
+  previous_swap_ = completed_submission_ = 0;
+  demand_ = peak_demand_ = peak_denied_ = drops_ = 0;
+  budget_frames_ = 0;
   for (auto& [key, sampler] : samplers_) dfn.vkDestroySampler(device, sampler, nullptr);
   samplers_.clear();
   resolves_.clear();
@@ -557,17 +580,18 @@ void TextureCache::Trim(uint64_t completed, uint64_t current) {
   }
   // Retired images the GPU no longer reads.
   if (!retired_images_.empty()) {
-    auto keep = retired_images_.begin();
-    for (auto& retired : retired_images_) {
-      if (retired.submission <= completed) {
-        DestroyImage(retired.image, retired.memory, retired.views);
-        retired_bytes_ -= std::min(retired_bytes_, retired.bytes);
-      } else {
-        *keep++ = std::move(retired);
-      }
-    }
-    retired_images_.erase(keep, retired_images_.end());
+    std::erase_if(retired_images_, [&](const RetiredImage& retired) {
+      if (retired.submission > completed) return false;
+      DestroyImage(retired.image, retired.memory, retired.views);
+      retired_bytes_ -= std::min(retired_bytes_, retired.bytes);
+      return true;
+    });
   }
+  previous_swap_ = current;
+  completed_submission_ = completed;
+  if (replacements_.active()) TrimReplacements(completed);
+  // Enlarged images have their own limit. Count the original until it is retired.
+  const auto guest_bytes = [&] { return texture_bytes_ - resident_bytes_; };
 
   // System memory (Mali and most phone GPUs use it for textures): read about
   // every half second; below the threshold the budget is halved.
@@ -588,7 +612,7 @@ void TextureCache::Trim(uint64_t completed, uint64_t current) {
     }
   }
   const uint64_t budget = low_memory_ ? budget_ / 2 : budget_;
-  if (auto_drop_ && texture_drop_levels_ && !low_memory_ && texture_bytes_ < budget / 8) {
+  if (auto_drop_ && texture_drop_levels_ && !low_memory_ && guest_bytes() < budget / 8) {
     // Plenty of room for a minute: a level up (4x the memory still fits).
     if (!roomy_since_) {
       roomy_since_ = current;
@@ -602,7 +626,7 @@ void TextureCache::Trim(uint64_t completed, uint64_t current) {
   } else {
     roomy_since_ = 0;
   }
-  if (texture_bytes_ <= budget) {
+  if (guest_bytes() <= budget) {
     return;
   }
   // Evict down to 7/8 of the budget, least recently used first, never a
@@ -612,7 +636,8 @@ void TextureCache::Trim(uint64_t completed, uint64_t current) {
   std::vector<std::pair<uint64_t, const Key*>> candidates;
   candidates.reserve(textures_.size());
   for (const auto& [key, texture] : textures_) {
-    if (texture->last_used <= completed && texture->last_used + kMinIdle <= current) {
+    if (!texture->replaced && texture->last_used <= completed &&
+        texture->last_used + kMinIdle <= current) {
       candidates.emplace_back(texture->last_used, &key);
     }
   }
@@ -621,11 +646,12 @@ void TextureCache::Trim(uint64_t completed, uint64_t current) {
   const uint64_t target = budget - budget / 8;
   uint64_t freed = 0, count = 0;
   for (const auto& [last_used, key] : candidates) {
-    if (texture_bytes_ <= target) break;
+    if (guest_bytes() <= target) break;
     auto it = textures_.find(*key);
     Texture& texture = *it->second;
     std::vector<VkImageView> views;
     for (auto& [swizzle, view] : texture.views) views.push_back(view);
+    DropReplacement(texture);
     DestroyImage(texture.image, texture.memory, views);
     texture_bytes_ -= std::min(texture_bytes_, texture.bytes);
     freed += texture.bytes;
@@ -634,12 +660,12 @@ void TextureCache::Trim(uint64_t completed, uint64_t current) {
   }
   // Still over after evicting all it may: the scene's own textures don't
   // fit. Automatic: a level down (a quarter of the memory per texture).
-  if (auto_drop_ && texture_bytes_ > target && texture_drop_levels_ < kMaxDropLevels &&
+  if (auto_drop_ && guest_bytes() > target && texture_drop_levels_ < kMaxDropLevels &&
       current >= next_drop_change_) {
     ++texture_drop_levels_;
     next_drop_change_ = current + 300;
     MANTRA_INFO("textures: automatic resolution down to 1/{} ({:.1f} MB over the {} MB budget{})",
-                1u << texture_drop_levels_, (texture_bytes_ - target) / 1048576.0, budget >> 20,
+                1u << texture_drop_levels_, (guest_bytes() - target) / 1048576.0, budget >> 20,
                 low_memory_ ? ", system memory low" : "");
   }
   if (count) {
@@ -666,7 +692,8 @@ uint64_t TextureCache::GuestDataHash(const Texture& texture) const {
 
 // --- Lookup -----------------------------------------------------------------
 
-TextureCache::Binding TextureCache::Get(const xenos::xe_gpu_texture_fetch_t& fetch, Host& host) {
+TextureCache::Binding TextureCache::Get(const xenos::xe_gpu_texture_fetch_t& fetch, Host& host,
+                                        bool trace) {
   Binding binding;
   const bool stacked = fetch.dimension == xenos::DataDimension::k2DOrStacked && fetch.stacked &&
                        fetch.size_2d.stack_depth > 0;
@@ -838,7 +865,7 @@ TextureCache::Binding TextureCache::Get(const xenos::xe_gpu_texture_fetch_t& fet
   // Loaded at another texture resolution (auto_drop_): reload, a few per
   // submission so a change doesn't stall one frame with every texture.
   bool redrop = false;
-  if (auto_drop_ && from_memory && !stale && !cpu_written && texture.max_drop &&
+  if (auto_drop_ && from_memory && !texture.replaced && !stale && !cpu_written && texture.max_drop &&
       texture.drop != std::min<uint32_t>(texture_drop_levels_, texture.max_drop)) {
     const uint64_t submission = host.CurrentSubmission();
     if (drop_reload_submission_ != submission) {
@@ -864,9 +891,39 @@ TextureCache::Binding TextureCache::Get(const xenos::xe_gpu_texture_fetch_t& fet
     // Loading may have submitted: the draw binding it is in this submission.
     current_submission_ = host.CurrentSubmission();
     texture.last_used = current_submission_;
+  } else if (from_memory && texture.replacement && texture.replacement_frame != replacement_frame_) {
+    // Install only on the first bind. Every draw in a frame sees the same file.
+    UpdateReplacement(texture, host);
   }
   if (!ready) {
     return binding;
+  }
+  if (!from_resolve && (texture.replacement_bytes || texture.replaced) &&
+      texture.replacement_frame != replacement_frame_) {
+    texture.replacement_frame = replacement_frame_;
+#if REX_PLATFORM_PS5
+    if (report_texture_frame) {
+      // Count once per swap, even when many draws use the same picture.
+      texture_frame_.need += texture.replacement_bytes ? ReplacementCharge(texture.replacement_bytes)
+                                                       : texture.bytes;
+      if (texture.replaced) {
+        texture_frame_.given += texture.bytes;
+        texture_frame_.reduced += texture.levels < texture.faces[0]->levels;
+      }
+    }
+#endif
+    if (profile_replacements_) {
+      demand_ += texture.replaced ? texture.bytes : ReplacementCharge(texture.replacement_bytes);
+    }
+    if (!texture.replaced && !texture.replacement && replacement_frame_ >= texture.retry_frame) {
+      wanted_.push_back(&texture);
+    }
+  }
+  if (trace && !from_resolve && texture.replacement_hash) {
+    const auto* entry = texture.replaced ? replacements_.Find(texture.replacement_hash) : nullptr;
+    MANTRA_FRAME_TRACE("  texture {:08X} guest {:016x} replacement {:016x} scale {}",
+                       texture.base_start, texture.replacement_hash, entry ? entry->file : 0,
+                       entry ? texture.rscale.FactorX() : 1.0);
   }
   binding.view = direct ? GetSurfaceView(*direct, texture, fetch.swizzle)
                         : GetView(texture, fetch.swizzle);
@@ -913,18 +970,401 @@ TextureCache::Binding TextureCache::Get(const xenos::xe_gpu_texture_fetch_t& fet
 
 // --- Loading ----------------------------------------------------------------
 
-void TextureCache::RetireImage(Texture& texture) {
-  RetiredImage retired{texture.image, texture.memory, {}, texture.bytes, current_submission_};
+void TextureCache::RetireImage(Texture& texture, uint64_t through) {
+  DropReplacement(texture);
+  RetiredImage retired{texture.image, texture.memory, {}, texture.bytes,
+                       std::min(through, current_submission_)};
   for (auto& [swizzle, view] : texture.views) retired.views.push_back(view);
-  retired_images_.push_back(std::move(retired));
+  if (retired.submission <= completed_submission_) {
+    DestroyImage(retired.image, retired.memory, retired.views);
+  } else {
+    retired_images_.push_back(std::move(retired));
+    retired_bytes_ += texture.bytes;
+  }
   texture_bytes_ -= std::min(texture_bytes_, texture.bytes);
-  retired_bytes_ += texture.bytes;
   texture.bytes = 0;
   texture.image = VK_NULL_HANDLE;
   texture.memory = VK_NULL_HANDLE;
   texture.views.clear();
   texture.initialized = false;
   texture.resolved_image = VK_NULL_HANDLE;
+}
+
+void TextureCache::UpdateReplacementBudget() {
+  static const uint64_t limit = [] {
+    const char* env = std::getenv("MANTRA_REPLACEMENT_BUDGET_MB");
+    return env ? uint64_t(std::strtoull(env, nullptr, 10)) << 20 : uint64_t(0);
+  }();
+  uint64_t budget = limit ? limit : 256ull << 20;
+#if REX_PLATFORM_PS5
+  heap_free_ = 0;
+  // The console driver reports one direct memory pool, including uploads.
+  const auto& ifn = device_->vulkan_instance()->functions();
+  if (device_->extensions().ext_EXT_memory_budget && ifn.vkGetPhysicalDeviceMemoryProperties2) {
+    VkPhysicalDeviceMemoryBudgetPropertiesEXT heaps = {
+        VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MEMORY_BUDGET_PROPERTIES_EXT};
+    VkPhysicalDeviceMemoryProperties2 memory = {
+        VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MEMORY_PROPERTIES_2};
+    memory.pNext = &heaps;
+    ifn.vkGetPhysicalDeviceMemoryProperties2(device_->physical_device(), &memory);
+    // Free memory fell 794 MiB in 0.7 s with the same replacements. Allow
+    // 128 MiB for uploads and a little for allocation rounding.
+    constexpr uint64_t kReserve = 960ull << 20;
+    const uint64_t free = heaps.heapBudget[0] - std::min(heaps.heapBudget[0], heaps.heapUsage[0]);
+    const uint64_t total = resident_bytes_ + free;
+    if (heaps.heapBudget[0]) {
+      budget = total - std::min(total, kReserve);
+      if (limit) budget = std::min(budget, limit);
+      heap_free_ = free;
+    }
+    if ((budget >> 27) != (replacement_budget_ >> 27)) {
+      MANTRA_INFO("texture memory: {} MB free, {} MB resident, {} MB limit, {} MB reserve",
+                  free >> 20, resident_bytes_ >> 20, budget >> 20, kReserve >> 20);
+    }
+  }
+#endif
+  replacement_budget_ = budget;
+}
+
+void TextureCache::CancelUpload(Texture& texture) {
+  if (!texture.replacement) return;
+  const uint64_t charge = ReplacementCharge(texture.replacement->bytes);
+  pending_bytes_ -= charge;
+  if (texture.replacement->submission) {
+    retired_uploads_.push_back(std::move(texture.replacement));
+  } else {
+    staging_bytes_ -= charge;
+    texture.replacement.reset();
+  }
+}
+
+void TextureCache::DropReplacement(Texture& texture) {
+  CancelUpload(texture);
+  if (texture.replaced) {
+    resident_bytes_ -= texture.bytes;
+    texture.format = texture.guest_format;
+    texture.replaced = false;
+  }
+  texture.replacement_bytes = texture.reduced_bytes = 0;
+}
+
+void TextureCache::FindReplacement(Texture& texture, const xenos::xe_gpu_texture_fetch_t& fetch,
+                                   uint32_t mip_min, const uint8_t* blocks, uint32_t face_bytes,
+                                   const uint8_t* stored, uint32_t stored_bytes) {
+  using F = xenos::TextureFormat;
+  static const bool log_misses = std::getenv("MANTRA_LOG_TEXTURE_MISSES") != nullptr;
+  for (uint32_t i = 0; i < texture.layers; ++i) {
+    uint64_t hash = TextureReplacementKey(uint32_t(fetch.format), texture.width, texture.height,
+                                          blocks + i * face_bytes, face_bytes);
+    const auto* entry = replacements_.Find(hash);
+    // Older index rows hash a single tiled level including its padding.
+    // A streamed level may be stored in the mip allocation without a base.
+    if (!entry && stored_bytes && texture.layers == 1 && fetch.tiled &&
+        (fetch.format == F::k_DXT1 || fetch.format == F::k_DXT4_5) &&
+        std::min(texture.width, texture.height) >= kMinReplacedSide) {
+      hash = texture.mip_length ? XXH3_64bits(stored, stored_bytes) : texture.content_hash;
+      entry = replacements_.Find(hash);
+    }
+    if (!i) texture.replacement_hash = hash;
+    if (log_misses) {
+      MANTRA_INFO("texture {:08X}: {}x{} fmt {} is {:016x}, {} (sign {} mip {} face {})",
+                  mip_min ? texture.mip_start : texture.base_start, texture.width, texture.height,
+                  uint32_t(fetch.format), hash, entry ? "known" : "not known",
+                  uint32_t(fetch.sign_x), mip_min, i);
+    }
+    // Never mix resolutions across a seam or strip mip filtering from a chain.
+    if (!entry || entry->width != texture.width || entry->height != texture.height ||
+        (texture.levels > 1 && entry->levels == 1) ||
+        (i && (entry->scale != texture.faces[0]->scale || entry->levels != texture.faces[0]->levels))) {
+      return;
+    }
+    texture.faces[i] = entry;
+  }
+  const auto& face = *texture.faces[0];
+  const uint64_t bytes = uint64_t(texture.layers) * TextureReplacementSize(
+      texture.width, texture.height, face.scale, face.levels);
+#if REX_PLATFORM_PS5
+  // Keep filtering available for a guest chain.
+  if (face.levels > (texture.levels > 1 ? 2u : 1u)) {
+    const uint64_t top = uint64_t(texture.layers) * TextureReplacementLevelSize(
+        texture.width * face.scale, texture.height * face.scale, 0);
+    if (bytes - top <= kReplacementStagingBytes) texture.reduced_bytes = uint32_t(bytes - top);
+  }
+#endif
+  if (bytes <= kReplacementStagingBytes || texture.reduced_bytes) {
+    texture.replacement_bytes = uint32_t(bytes);
+  }
+}
+
+void TextureCache::StartReplacement(Texture& texture, bool reduce) {
+  const auto format = texture.replaced ? texture.guest_format : texture.format;
+  const bool srgb = format == VK_FORMAT_BC1_RGBA_SRGB_BLOCK ||
+                    format == VK_FORMAT_BC2_SRGB_BLOCK ||
+                    format == VK_FORMAT_BC3_SRGB_BLOCK ||
+                    format == VK_FORMAT_R8G8B8A8_SRGB;
+  texture.replacement = replacements_.Load(texture.faces, texture.layers, srgb, reduce);
+  if (!texture.replacement) return;
+  auto& request = *texture.replacement;
+  request.levels_left = request.faces[0].levels;
+  request.bytes = reduce ? texture.reduced_bytes : texture.replacement_bytes;
+  request.level_end = request.bytes / request.layers;
+  pending_bytes_ += ReplacementCharge(request.bytes);
+  staging_bytes_ += ReplacementCharge(request.bytes);
+}
+
+void TextureCache::UpdateReplacement(Texture& texture, Host& host) {
+  using Request = TextureReplacements::Request;
+  const uint32_t state = texture.replacement->state.load(std::memory_order_acquire);
+  if (state == Request::kLoading) return;
+  if (state == Request::kFailed || state == Request::kUploadFailed) {
+    const bool try_smaller = !texture.replaced && texture.reduced_bytes &&
+                             texture.replacement->bytes == texture.replacement_bytes;
+    CancelUpload(texture);
+    // A failed resize must leave the installed picture intact.
+    if (state == Request::kUploadFailed) {
+      texture.retry_frame = try_smaller ? replacement_frame_ : replacement_frame_ + 120;
+    } else {
+      texture.retry_frame = UINT64_MAX;
+      if (!texture.replaced) DropReplacement(texture);
+      MANTRA_WARN("texture {:08X}: its replacement did not load", texture.base_start);
+    }
+    return;
+  }
+  Request& request = *texture.replacement;
+  const auto& face = request.faces[0];
+  const uint32_t width = face.width * face.scale, height = face.height * face.scale;
+  const auto row_bytes = [&](uint32_t level) {
+    return ((std::max(width >> level, 1u) + 3) / 4) * 16;
+  };
+  if (replacement_copied_ + row_bytes(request.levels_left - 1) > kReplacementCopyBytes) return;
+  VkCommandBuffer cmd = host.BeginUploadCommands(false);
+  if (!cmd) return;
+
+  const auto& dfn = device_->functions();
+  VkImageMemoryBarrier barrier = {VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER};
+  barrier.srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+  barrier.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+  barrier.image = request.image;
+  barrier.subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, face.levels, 0, request.layers};
+  if (!request.submission) {
+    barrier.dstAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
+    barrier.oldLayout = VK_IMAGE_LAYOUT_UNDEFINED;
+    barrier.newLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL;
+    dfn.vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT,
+                             0, 0, nullptr, 0, nullptr, 1, &barrier);
+  }
+  request.submission = current_submission_;
+  // BC7 rows are four texels high. Only the last row can end inside a block.
+  VkBufferImageCopy regions[6 * 15] = {};  // 16384 down to 1, six faces
+  uint32_t count = 0;
+  while (request.levels_left) {
+    const uint32_t level = request.levels_left - 1;
+    const uint32_t pitch = row_bytes(level);
+    const uint32_t h = std::max(height >> level, 1u);
+    const uint32_t rows = (h + 3) / 4;
+    const uint32_t take = std::min<uint32_t>(rows - request.rows_done,
+                                             (kReplacementCopyBytes - replacement_copied_) / pitch);
+    if (!take) break;
+    const uint32_t y = request.rows_done * 4;
+    VkBufferImageCopy& region = regions[count++];
+    region.bufferOffset = request.layer * (request.bytes / request.layers) +
+                          request.level_end - (rows - request.rows_done) * pitch;
+    region.imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, level, request.layer, 1};
+    region.imageOffset.y = int32_t(y);
+    region.imageExtent = {std::max(width >> level, 1u), std::min(take * 4, h - y), 1};
+    replacement_copied_ += take * pitch;
+    stats_.replacement_copy_bytes += take * pitch;
+    request.rows_done += take;
+    if (request.rows_done != rows) break;
+    request.rows_done = 0;
+    if (++request.layer < request.layers) continue;
+    request.layer = 0;
+    request.level_end -= rows * pitch;
+    --request.levels_left;
+  }
+  dfn.vkCmdCopyBufferToImage(cmd, request.staging, request.image,
+                             VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, count, regions);
+  if (request.levels_left) return;
+
+  // Earlier chunks are on the same queue. Expose only the complete mip chain.
+  barrier.srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
+  barrier.dstAccessMask = VK_ACCESS_SHADER_READ_BIT;
+  barrier.oldLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL;
+  barrier.newLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
+  dfn.vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_TRANSFER_BIT, kShaderStages, 0, 0, nullptr, 0,
+                           nullptr, 1, &barrier);
+  // This is the first bind of the frame. Earlier draws may have submitted
+  // after binding, but all of them precede the previous swap's submission end.
+  const uint32_t full = texture.replacement_bytes, smaller = texture.reduced_bytes;
+  RetireImage(texture, previous_swap_);  // keeps the upload through its own fence
+  texture.replacement_bytes = full;
+  texture.reduced_bytes = smaller;
+  texture.image = std::exchange(request.image, VkImage(VK_NULL_HANDLE));
+  texture.memory = std::exchange(request.memory, VkDeviceMemory(VK_NULL_HANDLE));
+  texture.bytes = request.image_bytes;
+  texture_bytes_ += texture.bytes;
+  resident_bytes_ += texture.bytes;
+  texture.guest_format = texture.format;
+  texture.format = request.srgb ? VK_FORMAT_BC7_SRGB_BLOCK : VK_FORMAT_BC7_UNORM_BLOCK;
+  texture.levels = face.levels;
+  texture.replaced = texture.initialized = true;
+  const uint32_t scale = kScaleOne * texture.faces[0]->scale / (texture.reduced() ? 2u : 1u);
+  texture.rscale = {scale, scale};
+  texture.retry_frame = texture.reduced() ? replacement_frame_ + 180 : 0;
+  ++stats_.replaced;
+  MANTRA_INFO("texture {:08X}: replaced by its {}x copy ({}x{}; {:.1f} MB of these)",
+              texture.base_start, texture.rscale.FactorX(), texture.width, texture.height,
+              resident_bytes_ / 1048576.0);
+}
+
+void TextureCache::TrimReplacements(uint64_t completed) {
+  replacement_copied_ = 0;
+  std::erase_if(retired_uploads_, [&](const auto& request) {
+    if (request->submission > completed) return false;
+    staging_bytes_ -= ReplacementCharge(request->bytes);
+    return true;
+  });
+  if (!budget_frames_) UpdateReplacementBudget();
+  budget_frames_ = (budget_frames_ + 1) % 30;
+
+  // No screen rectangle is known here. Break ties in last use with the
+  // level the game streamed and the size of the enlarged picture.
+  std::erase_if(wanted_, [](const Texture* t) {
+    return !t->replacement_bytes || t->replacement || t->replaced;
+  });
+  const auto priority = [](const Texture* t) {
+    return uint64_t(t->width) * t->height * t->faces[0]->scale;
+  };
+  const auto first = [&](const Texture* a, const Texture* b) {
+#if REX_PLATFORM_PS5
+    if (a->last_used != b->last_used) return a->last_used > b->last_used;
+#endif
+    if (priority(a) != priority(b)) return priority(a) > priority(b);
+    if (bool(a->base_length) != bool(b->base_length)) return a->base_length != 0;
+    return a->replacement_hash < b->replacement_hash;
+  };
+  std::sort(wanted_.begin(), wanted_.end(), first);
+
+  // Set aside the smallest allowed copy of every visible picture first.
+  const auto minimum = [](const Texture* t) {
+    return ReplacementCharge(t->reduced_bytes ? t->reduced_bytes : t->replacement_bytes);
+  };
+  uint64_t remaining = 0;
+  for (const auto* t : wanted_) remaining += minimum(t);
+
+  // Find idle images once, and only under pressure or to reap old uploads.
+  std::vector<Texture*> idle;
+  Texture* shrink = nullptr;
+  Texture* grow = nullptr;
+  uint64_t reclaimable = 0;
+  bool scanned = false;
+  const auto scan = [&] {
+    if (scanned) return;
+    scanned = true;
+    for (const auto& [key, texture] : textures_) {
+      if (texture->replaced && texture->reduced_bytes && !texture->replacement &&
+          texture->replacement_frame == replacement_frame_ &&
+          texture->retry_frame <= replacement_frame_) {
+        if (texture->reduced()) {
+          if (texture->replacement_bytes <= kReplacementStagingBytes &&
+              (!grow || first(texture.get(), grow))) grow = texture.get();
+        } else if (ReplacementCharge(texture->reduced_bytes) < texture->bytes &&
+                   (!shrink || first(shrink, texture.get()))) {
+          shrink = texture.get();
+        }
+      }
+      // One second off screen, even when a frame has many submissions.
+      if (texture->last_used > completed || texture->replacement_frame + 60 > replacement_frame_) {
+        continue;
+      }
+      CancelUpload(*texture);
+      if (texture->replaced) {
+        idle.push_back(texture.get());
+        reclaimable += texture->bytes;
+      }
+    }
+    std::sort(idle.begin(), idle.end(), [](const Texture* a, const Texture* b) {
+      return a->replacement_frame > b->replacement_frame;  // oldest at the back
+    });
+  };
+  const auto make_room = [&](uint64_t extra) {
+    while (!idle.empty() && resident_bytes_ + extra > replacement_budget_) {
+      Texture& victim = *idle.back();
+      idle.pop_back();
+      reclaimable -= victim.bytes;
+      RetireImage(victim, /*through=*/0);
+      ++drops_;
+    }
+  };
+  if (resident_bytes_ + pending_bytes_ + remaining > replacement_budget_ ||
+      (pending_bytes_ && budget_frames_ == 1)) {
+    scan();
+    make_room(0);
+  }
+#if REX_PLATFORM_PS5
+  if (!staging_bytes_ && replacement_budget_) {
+    // Late arrivals may need space already spent on a top level. Resize one
+    // live picture at a time, keeping the old image until the new one is ready.
+    if (shrink && resident_bytes_ - reclaimable + remaining > replacement_budget_) {
+      // The old image still counts. Check room for both the new image and
+      // its upload before borrowing any of the reserve.
+      if (budget_frames_ != 1) UpdateReplacementBudget();
+      const uint64_t scratch = 2 * ReplacementCharge(shrink->reduced_bytes);
+      if (replacement_budget_ && heap_free_ >= scratch + kReplacementStagingBytes &&
+          resident_bytes_ - reclaimable + remaining > replacement_budget_) {
+        StartReplacement(*shrink, true);
+      }
+    } else if (wanted_.empty() && budget_frames_ == 1 &&
+               resident_bytes_ + kReplacementStagingBytes < replacement_budget_) {
+      scan();
+      if (grow) StartReplacement(*grow, false);
+    }
+  }
+#endif
+  uint64_t denied = 0;
+  for (Texture* t : wanted_) {
+    remaining -= minimum(t);
+    uint64_t bytes = ReplacementCharge(t->replacement_bytes);
+    if (!scanned && resident_bytes_ + pending_bytes_ + bytes + remaining > replacement_budget_) {
+      scan();
+    }
+    const uint64_t used = resident_bytes_ - reclaimable + pending_bytes_;
+    const bool reduce = t->reduced_bytes && (bytes > kReplacementStagingBytes || t->retry_frame ||
+                                            used + bytes + remaining > replacement_budget_);
+    if (reduce) bytes = minimum(t);
+    if (used + bytes > replacement_budget_) {
+      denied += ReplacementCharge(t->replacement_bytes);
+      continue;
+    }
+    // A busy queue is temporary. Wait instead of lowering the resolution.
+    if (staging_bytes_ + bytes > kReplacementStagingBytes) break;
+    StartReplacement(*t, reduce);
+    if (!t->replacement) break;  // loader lock busy
+    make_room(pending_bytes_);
+  }
+  if (profile_replacements_) {
+    peak_demand_ = std::max(peak_demand_, demand_);
+    peak_denied_ = std::max(peak_denied_, denied);
+    demand_ = 0;
+    if (replacement_frame_ % 300 == 0) {
+      MANTRA_INFO("texture memory: {} MiB limit, {} resident, {} pending, peak frame {} MiB, "
+                  "peak denied {} MiB, {} idle drops",
+                  replacement_budget_ >> 20, resident_bytes_ >> 20, pending_bytes_ >> 20,
+                  peak_demand_ >> 20, peak_denied_ >> 20, drops_);
+      peak_demand_ = peak_denied_ = drops_ = 0;
+    }
+  }
+#if REX_PLATFORM_PS5
+  if (report_texture_frame) {
+    texture_frame_.denied = denied;
+    texture_frame_.guest = texture_bytes_ - resident_bytes_;
+    texture_frame_.staging = staging_bytes_;
+    report_texture_frame(texture_frame_);
+    texture_frame_ = {};
+  }
+#endif
+  wanted_.clear();
+  ++replacement_frame_;
 }
 
 bool TextureCache::CreateImage(Texture& texture) {
@@ -941,12 +1381,15 @@ bool TextureCache::CreateImage(Texture& texture) {
   info.usage = VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT;
   info.sharingMode = VK_SHARING_MODE_EXCLUSIVE;
   info.initialLayout = VK_IMAGE_LAYOUT_UNDEFINED;
+  const auto start = std::chrono::steady_clock::now();
   if (!util::CreateDedicatedAllocationImage(device_, info, util::MemoryPurpose::kDeviceLocal,
                                             texture.image, texture.memory)) {
     MANTRA_WARN_ONCE("failed to create a {}x{} texture (format {})", texture.width,
                      texture.height, int32_t(texture.format));
     return false;
   }
+  stats_.allocate_ns += std::chrono::duration_cast<std::chrono::nanoseconds>(
+                            std::chrono::steady_clock::now() - start).count();
   NoteImageMemory(device_, texture.image, texture.memory);
   VkMemoryRequirements requirements = {};
   device_->functions().vkGetImageMemoryRequirements(device_->device(), texture.image,
@@ -1014,7 +1457,16 @@ bool TextureCache::LoadFromMemory(Texture& texture, uint64_t previously_used,
   const uint32_t host_width = std::max(width >> mip_min, 1u);
   const uint32_t host_height = std::max(height >> mip_min, 1u);
   const uint32_t host_levels = mip_max - mip_min + 1;
-  // Another scale, or another size (a reload at another texture resolution).
+  // A 2x file one level down is native size, but its image is still BC7.
+  if (texture.replaced) {
+    RetireImage(texture);
+  } else {
+    DropReplacement(texture);
+  }
+  texture.replacement_hash = 0;
+  texture.retry_frame = 0;
+  // Another scale (an enlarged copy too), or another size (a reload at another
+  // texture resolution).
   if (texture.image && (!texture.rscale.Native() || texture.width != host_width ||
                         texture.height != host_height || texture.levels != host_levels ||
                         texture.depth != std::max(depth >> mip_min, 1u))) {
@@ -1038,8 +1490,15 @@ bool TextureCache::LoadFromMemory(Texture& texture, uint64_t previously_used,
   // Watch first, then read: a racing CPU write makes the next use reload.
   const uint32_t base_address = base_page << 12;
   const uint32_t mip_address = mip_page << 12;
-  const uint32_t base_length = base_page ? layout.base.level_data_extent_bytes : 0;
-  const uint32_t mip_length = mip_page ? layout.mips_total_extent_bytes : 0;
+  // A linear byte or halfword can use the far end of the final swapped
+  // word. Watch and hash the same bytes that the untile step reads.
+  const auto extent = [&](uint32_t bytes) {
+    if (fetch.endianness == xenos::Endian::kNone) return bytes;
+    const uint32_t mask = fetch.endianness == xenos::Endian::k8in16 ? 1u : 3u;
+    return (bytes + mask) & ~mask;
+  };
+  const uint32_t base_length = base_page ? extent(layout.base.level_data_extent_bytes) : 0;
+  const uint32_t mip_length = mip_page ? extent(layout.mips_total_extent_bytes) : 0;
   texture.base_start = base_address;
   texture.base_length = base_length;
   texture.mip_start = mip_address;
@@ -1077,6 +1536,7 @@ bool TextureCache::LoadFromMemory(Texture& texture, uint64_t previously_used,
   // comes).
   texture.swap_generation = texture_swap::Generation();
   texture.swap_candidate = false;
+  bool swapped = false;
   if (fetch.format == xenos::TextureFormat::k_DXT4_5 && swap_base_length && mip_max == 0) {
     const auto swaps = texture_swap::Current();
     texture.swap_candidate = !swaps && base_length <= (64u << 10);
@@ -1086,6 +1546,7 @@ bool TextureCache::LoadFromMemory(Texture& texture, uint64_t previously_used,
       texture.swap_candidate = true;
       if (swaps->active && std::memcmp(base_src, e.original.data(), base_length) == 0) {
         base_src = e.replacement.data();
+        swapped = true;
         MANTRA_DEBUG("texture {:08X}: swapped ({}x{})", base_address, width, height);
         break;
       }
@@ -1098,13 +1559,30 @@ bool TextureCache::LoadFromMemory(Texture& texture, uint64_t previously_used,
     const uint32_t base_chunks = (base_bytes + kSwapChunk - 1) / kSwapChunk;
     const uint32_t mip_chunks = (mip_bytes + kSwapChunk - 1) / kSwapChunk;
     const auto endianness = fetch.endianness;
+    // A linear 8-bit level can end partway through a word.
+    const auto tail = [&](uint8_t* dst, const uint8_t* src, uint32_t length) {
+      for (uint32_t i = length & ~3u; i < length; ++i) {
+        dst[i] = src[endianness == xenos::Endian::k8in16 ? (i ^ 1u) : i];
+      }
+    };
+    tail(swapped_base_.data(), base_src, swap_base_length);
+    tail(swapped_mips_.data(), mip_src, mip_length);
     workers_.Run(base_chunks + mip_chunks, [&](size_t i) {
       const bool base = i < base_chunks;
       const uint32_t offset = uint32_t(base ? i : i - base_chunks) * kSwapChunk;
       const uint32_t total = base ? base_bytes : mip_bytes;
-      rex::graphics::texture_conversion::CopySwapBlock(
-          endianness, (base ? swapped_base_.data() : swapped_mips_.data()) + offset,
-          (base ? base_src : mip_src) + offset, std::min(kSwapChunk, total - offset));
+      const uint32_t bytes = std::min(kSwapChunk, total - offset);
+      uint8_t* dst = (base ? swapped_base_.data() : swapped_mips_.data()) + offset;
+      const uint8_t* src = (base ? base_src : mip_src) + offset;
+      if (endianness == xenos::Endian::k16in32) {
+        // The SDK passes a byte count to a helper counting 32-bit words.
+        for (uint32_t j = 0; j < bytes; j += 4) {
+          std::memcpy(dst + j, src + j + 2, 2);
+          std::memcpy(dst + j + 2, src + j, 2);
+        }
+      } else {
+        rex::graphics::texture_conversion::CopySwapBlock(endianness, dst, src, bytes);
+      }
     });
   }
   stats_.load_bytes += swap_base_length + mip_length;
@@ -1203,6 +1681,17 @@ bool TextureCache::LoadFromMemory(Texture& texture, uint64_t previously_used,
     r.imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, h, 0, layers};
     r.imageExtent = {lw, lh, p.ld};
   }
+  // Copy formats already have tight block rows. For decoded formats keep
+  // just the first resident guest level while the workers walk its blocks.
+  const bool match = replacements_.active() && !swapped && texture.dimension != k3D && !texture.stacked &&
+                     (layers == 1 || host_width == host_height) &&
+                     replacements_.HasSize(host_width, host_height) &&
+                     bpb && ReplacementBlockBytes(uint32_t(fetch.format)) == bpb &&
+                     texture.format != VK_FORMAT_R8_SNORM && texture.format != VK_FORMAT_R8G8_SNORM &&
+                     texture.format != VK_FORMAT_R8G8B8A8_SNORM;
+  const uint32_t face_bytes = plans[0].blocks_x * plans[0].blocks_y * bpb;
+  std::vector<uint8_t> encoded;
+  if (match && decode != kCopy) encoded.resize(face_bytes * layers);
   const bool stacked = texture.stacked;
   const bool tiled = fetch.tiled;
   const auto run_job = [&](size_t index) {
@@ -1246,7 +1735,7 @@ bool TextureCache::LoadFromMemory(Texture& texture, uint64_t previously_used,
           offset = slice + (is_3d ? uint32_t(texture_util::GetTiledOffset3D(
                                         int32_t(sx), int32_t(sy), int32_t(sz), p.pitch_blocks,
                                         p.slice_rows, bpb_log2))
-                                  : TiledOffset2D(sx, sy, p.pitch_blocks, bpb_log2));
+                                  : ReplacementTiledOffset2D(sx, sy, p.pitch_blocks, bpb_log2));
         } else {
           offset = slice + (uint64_t(sz) * p.slice_rows + uint64_t(sy)) * p.row_pitch_bytes +
                    uint64_t(sx) * bpb;
@@ -1258,6 +1747,9 @@ bool TextureCache::LoadFromMemory(Texture& texture, uint64_t previously_used,
         if (decode == kCopy) {
           std::memcpy(plane_out + (uint64_t(y) * p.host_blocks_x + x) * hbpb, block, bpb);
           continue;
+        }
+        if (!job.h && !encoded.empty()) {
+          std::memcpy(encoded.data() + layer * face_bytes + (y * p.blocks_x + x) * bpb, block, bpb);
         }
         DecodeBlock(decode, decode_signed, block, decoded, nx);
         // Clip the decoded texels to the level (partial edge blocks).
@@ -1328,6 +1820,22 @@ bool TextureCache::LoadFromMemory(Texture& texture, uint64_t previously_used,
                            nullptr, 1, &barrier);
   texture.initialized = true;
   texture.resolved_image = VK_NULL_HANDLE;
+  if (match) {
+    const uint8_t* stored = base_src;
+    uint32_t stored_bytes = base_length;
+    if (mip_min) {
+      stored_bytes = 0;
+      if (mip_min < layout.packed_level) {
+        const uint32_t bytes = layout.mips[mip_min].level_data_extent_bytes;
+        if (plans[0].source_offset + bytes <= mip_length) {
+          stored = mip_src + plans[0].source_offset;
+          stored_bytes = bytes;
+        }
+      }
+    }
+    FindReplacement(texture, fetch, mip_min, encoded.empty() ? untiled : encoded.data(), face_bytes,
+                    stored, stored_bytes);
+  }
   ++stats_.loads;
   stats_.load_ns += uint64_t(
       std::chrono::duration_cast<std::chrono::nanoseconds>(Clock::now() - load_start).count());
@@ -1362,7 +1870,7 @@ bool TextureCache::CopyFromResolved(Texture& texture, const xenos::xe_gpu_textur
                                     uint32_t address, Host& host, ResolvedSurface*& direct) {
   direct = nullptr;
   ResolvedSurface* surface = resolved_->Find(address);
-  if (!surface || !surface->write_count || !cmd_copy_image_ ||
+  if (!surface || !surface->write_count || !cmd_copy_image_ || texture.dimension == kCube ||
       (texture.dimension == k3D && !texture.stacked)) {
     return false;
   }
@@ -1388,6 +1896,9 @@ bool TextureCache::CopyFromResolved(Texture& texture, const xenos::xe_gpu_textur
   texture_util::GetSubresourcesFromFetchConstant(fetch, &width_minus_1, &height_minus_1,
                                                  &depth_minus_1, nullptr, nullptr, nullptr,
                                                  nullptr);
+  // A render target can reuse a guest address. Never copy into a BC7 image
+  // or expose an old file after a newer resolve.
+  if (texture.replaced || texture.replacement_bytes) RetireImage(texture);
   // Same format (or its sRGB view) and size: sample the surface itself
   // (normalized coordinates need the exact size). Saves a full-surface copy
   // per resolve.
@@ -1430,7 +1941,8 @@ bool TextureCache::CopyFromResolved(Texture& texture, const xenos::xe_gpu_textur
       return false;
     }
   }
-  if (texture.image && texture.rscale != surface->image.rscale) {
+  if (texture.image && (texture.rscale != surface->image.rscale || texture.levels != 1 ||
+                        texture.width != width_minus_1 + 1 || texture.height != height_minus_1 + 1)) {
     RetireImage(texture);
   }
   if (!texture.image) {

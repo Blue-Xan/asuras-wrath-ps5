@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-only
 #include "mantra_renderer/render_scale.h"
+#include "mantra_renderer/texture_replacement_file.h"
 #include "mantra_renderer/texture_swap.h"
 #include "platform.h"
 
@@ -51,6 +52,8 @@ const LinkedSymbol kMantraSymbols[] = {
     {"mantra_set_presentation", Address(&mantra_set_presentation)},
     {"mantra_set_texture_swaps", Address(&mantra_set_texture_swaps)},
     {"mantra_enable_texture_swaps", Address(&mantra_enable_texture_swaps)},
+    {"mantra_set_texture_replacements", Address(&mantra_set_texture_replacements)},
+    {"mantra_set_interface_replacements", Address(&mantra_set_interface_replacements)},
 };
 
 }  // namespace

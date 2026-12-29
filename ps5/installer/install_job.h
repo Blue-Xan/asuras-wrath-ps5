@@ -35,6 +35,12 @@ class InstallJob {
   void SetTotal(uint64_t bytes) { bytes_total_ = bytes; }
   void SetDone(uint64_t bytes) { bytes_done_ = bytes; }
   void AddDone(uint64_t bytes) { bytes_done_ += bytes; }
+  // Counts as progress, but not for the speed: from an earlier, stopped job.
+  void AddSaved(uint64_t bytes) {
+    bytes_saved_ += bytes;
+    bytes_done_ += bytes;
+  }
+  void Rename(const std::string& title);
   bool BeginFinishing();
 
  private:
@@ -48,6 +54,7 @@ class InstallJob {
   KeyValues values_;
   std::string id_;
   std::atomic<uint64_t> bytes_done_{0};
+  std::atomic<uint64_t> bytes_saved_{0};
   std::atomic<uint64_t> bytes_total_{0};
   std::chrono::steady_clock::time_point started_ = std::chrono::steady_clock::now();
   std::atomic<double> copy_seconds_{0};

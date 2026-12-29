@@ -6,8 +6,10 @@
 #include <cctype>
 #include <charconv>
 #include <map>
+#include <memory>
 #include <optional>
 #include <string_view>
+#include <utility>
 #include <vector>
 
 namespace recomp::update {
@@ -96,7 +98,7 @@ class Exchange {
   explicit Exchange(const Transfer& transfer)
       : transfer_(transfer), stream_(transfer.stopped), buffer_(kBufferSize) {}
 
-  Status Request(const Address& address);
+  Status Request(const Address& address, bool keep_open = false);
   const Header& header() const { return header_; }
   Outcome ReceiveBody();
 
@@ -113,6 +115,7 @@ class Exchange {
   std::vector<uint8_t> buffer_;
   size_t begin_ = 0;
   size_t end_ = 0;
+  bool connected_ = false;
 };
 
 Outcome ToOutcome(Status status) {
@@ -145,15 +148,24 @@ Status Exchange::ReadLine(std::string* line) {
   return Status::kFailed;
 }
 
-Status Exchange::Request(const Address& address) {
-  Status status = stream_.Connect(address.host, address.port);
-  if (status != Status::kOk)
-    return status;
+Status Exchange::Request(const Address& address, bool keep_open) {
+  Status status = Status::kOk;
+  if (!connected_) {
+    status = stream_.Connect(address.host, address.port);
+    if (status != Status::kOk)
+      return status;
+    connected_ = true;
+  }
   std::string request = "GET " + address.path + " HTTP/1.1\r\nHost: " + address.host +
                         "\r\nUser-Agent: recomp-installer\r\nAccept: */*\r\n"
-                        "Accept-Encoding: identity\r\nConnection: close\r\n";
-  if (transfer_.first_byte > 0)
-    request += "Range: bytes=" + std::to_string(transfer_.first_byte) + "-\r\n";
+                        "Accept-Encoding: identity\r\nConnection: " +
+                        (keep_open ? "keep-alive" : "close") + "\r\n";
+  if (transfer_.first_byte || transfer_.end_byte) {
+    request += "Range: bytes=" + std::to_string(transfer_.first_byte) + "-";
+    if (transfer_.end_byte)
+      request += std::to_string(transfer_.end_byte - 1);
+    request += "\r\n";
+  }
   status = stream_.Write(request + "\r\n");
   std::string text;
   for (std::string line; status == Status::kOk;) {
@@ -260,6 +272,94 @@ Outcome Fetch(const Transfer& transfer) {
     return exchange.ReceiveBody();
   }
   return Outcome::kRefused;
+}
+
+struct RangeReader::State {
+  std::string origin;
+  std::string direct;  // Where the redirects led. Asked first, as long as it works.
+  std::optional<Address> address;
+  std::unique_ptr<Exchange> exchange;
+  Transfer transfer;
+
+  Outcome Open(std::string next);
+  Outcome Receive();
+};
+
+Outcome RangeReader::State::Open(std::string next) {
+  for (int i = 0; i <= kMostRedirects; ++i) {
+    address = ParseAddress(next);
+    if (!address)
+      return Outcome::kRefused;
+    exchange = std::make_unique<Exchange>(transfer);
+    if (const Status status = exchange->Request(*address, true); status != Status::kOk)
+      return ToOutcome(status);
+    const Header& header = exchange->header();
+    if (header.status >= 300 && header.status < 400) {
+      next = header.Field("location");
+      if (next.starts_with('/'))
+        next = "https://" + address->host + ":" + address->port + next;
+      continue;
+    }
+    if (header.status >= 500 || header.status == 429)
+      return Outcome::kInterrupted;
+    direct = next;
+    return Outcome::kComplete;
+  }
+  return Outcome::kRefused;
+}
+
+Outcome RangeReader::State::Receive() {
+  constexpr int kPart = 206;
+  const Header& header = exchange->header();
+  const auto response = Accepted(header, transfer.first_byte);
+  const auto length = ParseNumber(header.Field("content-length"));
+  if (!response || response->status != kPart || length != transfer.end_byte - transfer.first_byte)
+    return Outcome::kRefused;
+  const bool closes = header.Field("connection") == "close";
+  const Outcome outcome = exchange->ReceiveBody();
+  if (outcome != Outcome::kComplete || closes)
+    exchange.reset();
+  return outcome;
+}
+
+RangeReader::RangeReader(std::string address, std::function<bool()> stopped)
+    : state_(std::make_unique<State>()) {
+  state_->origin = std::move(address);
+  state_->transfer.stopped = std::move(stopped);
+}
+
+RangeReader::~RangeReader() = default;
+
+Outcome RangeReader::Read(uint64_t first_byte, uint64_t end_byte,
+                          const std::function<bool(const uint8_t* data, size_t size)>& receive) {
+  State& state = *state_;
+  state.transfer.first_byte = first_byte;
+  state.transfer.end_byte = end_byte;
+  state.transfer.receive = receive;
+  if (state.exchange) {
+    // The server may have closed a connection that waited.
+    constexpr int kPart = 206;
+    if (state.exchange->Request(*state.address, true) == Status::kOk &&
+        state.exchange->header().status == kPart) {
+      return state.Receive();
+    }
+    state.exchange.reset();
+    if (state.transfer.stopped())
+      return Outcome::kStopped;
+  }
+  Outcome opened = Outcome::kRefused;
+  if (!state.direct.empty())
+    opened = state.Open(std::exchange(state.direct, {}));
+  if (opened == Outcome::kRefused || (opened == Outcome::kComplete && state.exchange->header().status >= 400))
+    opened = state.Open(state.origin);
+  if (opened != Outcome::kComplete) {
+    state.exchange.reset();
+    return opened;
+  }
+  const Outcome outcome = state.Receive();
+  if (outcome != Outcome::kComplete)
+    state.exchange.reset();
+  return outcome;
 }
 
 }  // namespace recomp::update

@@ -2,7 +2,8 @@
 # SPDX-License-Identifier: GPL-3.0-only
 """Writes a copy of the shader cache with smoother motion blur, glow and colours.
 
-The motion blur takes 24 samples instead of 5 and is shorter on characters. The blur of glows and distant
+The motion blur takes 24 samples instead of 5 and is shorter: it was made for 30 frames a second. Its
+reach is limited, most of all on characters. The blur of glows and distant
 backgrounds fills the gaps that a higher resolution leaves between its samples.
 The finished picture is dithered, so soft skies have no visible steps.
 

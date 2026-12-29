@@ -22,7 +22,7 @@ namespace {
 
 constexpr const char* kDamaged = "The download is damaged. Try again.";
 constexpr const char* kStorageFull =
-    "The update could not be saved. Is the console's storage full? The PS5 keeps about 80 GB of "
+    "The update could not be saved. Is the console's storage full? The PS5 keeps about 86 GB of "
     "its storage for itself.";
 
 class Sha256 {

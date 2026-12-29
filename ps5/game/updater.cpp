@@ -53,7 +53,7 @@ std::string Updater::OfferedVersion() const {
 }
 
 void Updater::Check() {
-  if (state_ == State::kChecking || around_.updated_by_store)
+  if (state_ == State::kChecking)
     return;
   state_ = State::kChecking;
   problem_.clear();
@@ -75,6 +75,11 @@ void Updater::EndCheck(const std::string& problem) {
   if (!problem.empty()) {
     REXLOG_WARN("update check: {}", problem);
     state_ = State::kUnknown;
+    return;
+  }
+  // The texture offer uses this feed even when the store updates the app.
+  if (around_.updated_by_store) {
+    state_ = State::kUpToDate;
     return;
   }
   const bool newer = IsNewerVersion(OfferedVersion(), around_.version);

@@ -187,7 +187,7 @@ bool NativeCommandProcessor::SetupContext() {
     VkFenceCreateInfo fence_info = {VK_STRUCTURE_TYPE_FENCE_CREATE_INFO};
     // Copies: sampled images; the upscaler: a few combined image samplers.
     VkDescriptorPoolSize pool_sizes[2] = {
-        {VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE, kDescriptorSetsPerSlot},
+        {VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE, 2 * kDescriptorSetsPerSlot},
         {VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 64}};
     VkDescriptorPoolCreateInfo descriptor_info = {VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO};
     descriptor_info.maxSets = kDescriptorSetsPerSlot;
@@ -460,6 +460,27 @@ struct ScopedNs {
   }
 };
 
+// Refresh calls back synchronously to draw and submit. Measure just the
+// presenter work around that callback, including waiting for a writable image.
+template <typename Refresh>
+bool RefreshOutput(ui::Presenter* presenter, uint64_t* handoff_ns, uint32_t width, uint32_t height,
+                   uint32_t display_width, uint32_t display_height, Refresh refresh) {
+  if (!handoff_ns) {
+    return presenter->RefreshGuestOutput(width, height, display_width, display_height, refresh);
+  }
+  uint64_t callback_ns = 0;
+  const auto start = std::chrono::steady_clock::now();
+  const bool ok = presenter->RefreshGuestOutput(
+      width, height, display_width, display_height, [&](ui::Presenter::GuestOutputRefreshContext& ctx) {
+        ScopedNs callback{callback_ns};
+        return refresh(ctx);
+      });
+  const auto elapsed = std::chrono::steady_clock::now() - start;
+  *handoff_ns += uint64_t(std::chrono::duration_cast<std::chrono::nanoseconds>(elapsed).count()) -
+                 callback_ns;
+  return ok;
+}
+
 // CPU time of the calling thread, in nanoseconds.
 uint64_t ThreadCpuNs() { return asura::platform::ThreadCpuNs(); }
 
@@ -548,7 +569,7 @@ void NativeCommandProcessor::InitializeGpuProfiler() {
   const auto& dfn = vulkan_device_->functions();
   VkQueryPoolCreateInfo info = {VK_STRUCTURE_TYPE_QUERY_POOL_CREATE_INFO};
   info.queryType = VK_QUERY_TYPE_TIMESTAMP;
-  info.queryCount = kGpuQueriesPerSlot;
+  info.queryCount = kGpuQueriesPerSlot + 2;  // separate upload command buffer
   for (uint32_t i = 0; i < kFrameSlots; ++i) {
     if (dfn.vkCreateQueryPool(device, &info, nullptr, &p.pools[i]) != VK_SUCCESS) {
       MANTRA_WARN("gpu profile: query pool creation failed, profiling off");
@@ -617,6 +638,27 @@ void NativeCommandProcessor::CollectGpuProfile(uint32_t slot_index) {
         since_setup = 0;
       }
     }
+  }
+  // A swap can span several submissions, some already finished at swap time.
+  FrameSlot& slot = frame_slots_[slot_index];
+  const auto elapsed = [&](uint64_t first, uint64_t last) {
+    return uint64_t(double((last - first) & p.valid_mask) * p.ns_per_tick);
+  };
+  const uint64_t gpu = result == VK_SUCCESS ? elapsed(ticks.front(), ticks.back()) : 0;
+  uint64_t upload = 0, pair[2] = {};
+  if (slot.timed_upload &&
+      p.get_results(vulkan_device_->device(), p.pools[slot_index], kGpuQueriesPerSlot, 2,
+                    sizeof(pair), pair, sizeof(uint64_t), VK_QUERY_RESULT_64_BIT) == VK_SUCCESS) {
+    upload = elapsed(pair[0], pair[1]);
+  }
+  if (slot.slow) {
+    slot.slow->gpu_ns += gpu;
+    slot.slow->upload_ns += upload;
+    if (slot.slow.use_count() == 1) slot.slow->Log();
+    slot.slow.reset();
+  } else if (slot.submission >= frame_timing_.first_submission) {
+    frame_timing_.gpu_ns += gpu;
+    frame_timing_.upload_ns += upload;
   }
   marks.clear();
 }
@@ -824,7 +866,13 @@ bool NativeCommandProcessor::SubmitCommands() {
   }
   VkCommandBuffer buffers[2];
   uint32_t buffer_count = 0;
+  slot.timed_upload = slot.upload_recording && gpu_profiler_.mode;
   if (slot.upload_recording) {
+    if (slot.timed_upload) {
+      gpu_profiler_.write_timestamp(slot.upload_buffer, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT,
+                                    gpu_profiler_.pools[submission_current_ % kFrameSlots],
+                                    kGpuQueriesPerSlot + 1);
+    }
     slot.upload_recording = false;
     if (const VkResult upload_result = dfn.vkEndCommandBuffer(slot.upload_buffer);
         upload_result != VK_SUCCESS) {
@@ -1071,7 +1119,8 @@ VkDescriptorPool NativeCommandProcessor::ReserveDescriptorSets(uint32_t count) {
 
 mantra::RenderTarget* NativeCommandProcessor::GetColorTarget(
     VkCommandBuffer cmd, uint32_t base_tiles, uint32_t pitch_px, xenos::MsaaSamples msaa,
-    xenos::ColorRenderTargetFormat format, uint64_t frame, std::source_location where) {
+    xenos::ColorRenderTargetFormat format, uint64_t frame, const VkRect2D* overwrite,
+    std::source_location where) {
   mantra::RenderTarget* from = nullptr;
   mantra::RenderTarget* rt =
       render_targets_.GetColor(cmd, base_tiles, pitch_px, msaa, format, frame, &from);
@@ -1103,10 +1152,6 @@ mantra::RenderTarget* NativeCommandProcessor::GetColorTarget(
   if (!src_view || !dst_view) {
     return rt;
   }
-  mantra::TransitionImage(vulkan_device_, cmd, from->image, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
-                          VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT, VK_ACCESS_SHADER_READ_BIT);
-  mantra::TransitionImage(vulkan_device_, cmd, rt->image, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,
-                          mantra::kColorAttachmentStage, mantra::kColorAttachmentAccess);
   mantra::CopyRect rect;
   rect.width = std::min(rt->image.width, from->image.width);
   rect.height = std::min(rt->image.height, from->image.height);
@@ -1119,10 +1164,43 @@ mantra::RenderTarget* NativeCommandProcessor::GetColorTarget(
   from->dirty_rows = 0;
   rt->dirty_rows = 0;
   rt->written_rows = std::max(rt->written_rows, rect.height);
+  // The caller clears all channels immediately. Only convert rows below
+  // that clear. Integer scales give both rectangles the same row boundary.
+  if (overwrite && !overwrite->offset.x && !overwrite->offset.y &&
+      overwrite->extent.width >= rect.width && !(rt->image.rscale.y % mantra::kScaleOne) &&
+      render_targets_.GetView(*rt, mantra::RenderTargetPool::HostColorFormat(format))) {
+    const uint32_t rows = std::min(rect.height, overwrite->extent.height);
+    rect.y = int32_t(rows);
+    rect.height -= rows;
+  }
   if (!rect.height) {
     ++draw_stats_.float7e3_conversions_skipped;
     return rt;
   }
+  // A deferred RGBA8 zero clear is all zero bits in the packed view too.
+  // Mode 2 decodes that to four exact zeros. Keep the source clear pending
+  // for its own readers and write the same zeros without sampling it.
+  if (!to_32 && !rect.y && from->image.rscale == rt->image.rscale &&
+      !from->pending_clears.empty()) {
+    const auto& last = from->pending_clears.back();
+    const auto rgba = from->views.find(VK_FORMAT_R8G8B8A8_UNORM);
+    const auto& c = last.value.color.float32;
+    if (rgba != from->views.end() && rgba->second == last.view &&
+        !last.rect.offset.x && !last.rect.offset.y &&
+        last.rect.extent.width >= mantra::HostSize(rect.width, rt->image.rscale.x) &&
+        last.rect.extent.height >= mantra::HostSize(rect.height, rt->image.rscale.y) &&
+        c[0] == 0 && c[1] == 0 && c[2] == 0 && c[3] == 0) {
+      render_targets_.ClearColor(cmd, *rt, format, {{0, 0}, {rect.width, rect.height}}, 0);
+      rt->dirty_rows = 0;
+      ++draw_stats_.float7e3_conversions_skipped;
+      return rt;
+    }
+  }
+  render_targets_.FlushClears(cmd, *from);
+  mantra::TransitionImage(vulkan_device_, cmd, from->image, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
+                          VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT, VK_ACCESS_SHADER_READ_BIT);
+  mantra::TransitionImage(vulkan_device_, cmd, rt->image, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,
+                          mantra::kColorAttachmentStage, mantra::kColorAttachmentAccess);
   mantra::CopyPushConstants constants;
   constants.mode = to_32 ? 1 : 2;
   if (copy_pipelines_.Record(cmd, CurrentSlot().descriptor_pool, src_view, false, dst_view,
@@ -1654,7 +1732,33 @@ bool NativeCommandProcessor::Resolve() {
   const auto color_info = regs.Get<reg::RB_COLOR_INFO>(
       reg::RB_COLOR_INFO::rt_register_indices[info.rb_copy_control.copy_src_select & 3]);
 
-  // Copy.
+  // A full overwrite needs neither the initial zero nor the old, smaller
+  // surface. Compare the actual allocation, including any retained padding.
+  const auto prepare = [&](mantra::ResolvedSurface& surface, VkDescriptorPool pool) {
+    const VkRect2D area = mantra::HostRect({{rect.x, rect.y}, {rect.width, rect.height}},
+                                           surface.image.rscale);
+    if (pool && !surface.initialized && !area.offset.x && !area.offset.y &&
+        area.extent.width == surface.image.host_width &&
+        area.extent.height == surface.image.host_height) {
+      return;
+    }
+    resolved_surfaces_.PrepareWrite(cmd, surface);
+  };
+  const auto finish = [&](mantra::ResolvedSurface& surface) {
+    surface.initialized = true;
+    surface.grown_from = nullptr;
+    // Directly sampled last time: do the first-read transition here, while
+    // outside rendering. Binding it needn't split the next guest pass.
+    if (!surface.sample_views.empty()) {
+      mantra::TransitionImage(vulkan_device_, cmd, surface.image,
+                              VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
+                              VK_PIPELINE_STAGE_VERTEX_SHADER_BIT | VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT,
+                              VK_ACCESS_SHADER_READ_BIT);
+    }
+  };
+
+  // A snapshot or descriptor rollover may submit and collect old images.
+  // Grow the destination only after those steps, in the submission using it.
   if (copying_depth && info.copy_dest_extent_length) {
     // Depth -> an R32_SFLOAT surface with the guest depth values; the
     // k_24_8 / k_24_8_FLOAT texture decoders copy from it (shadow maps).
@@ -1671,14 +1775,16 @@ bool NativeCommandProcessor::Resolve() {
                                                                          rect.x, rt->image.width));
       rect.height = std::min<uint32_t>(
           rect.height, rt->image.height - std::min<uint32_t>(rect.y, rt->image.height));
+      VkDescriptorPool descriptor_pool = ReserveDescriptorSet();
+      cmd = BeginNonDrawCommands();
+      if (!cmd) return false;
+      rt->last_used_frame = submission_current_;
       mantra::ResolvedSurface* surface = resolved_surfaces_.Get(
           dest_address, std::max<uint32_t>(dest_pitch.copy_dest_pitch, rect.x + rect.width),
           std::max<uint32_t>(dest_pitch.copy_dest_height, rect.y + rect.height),
-          info.copy_dest_info.copy_dest_format, frame, true, SurfaceScaleUnits());
-      VkDescriptorPool descriptor_pool = ReserveDescriptorSet();
-      cmd = BeginNonDrawCommands();
-      if (surface && cmd) resolved_surfaces_.PrepareWrite(cmd, *surface);
-      if (surface && descriptor_pool && cmd && rect.width && rect.height) {
+          info.copy_dest_info.copy_dest_format, submission_current_, true, SurfaceScaleUnits());
+      if (surface) prepare(*surface, descriptor_pool);
+      if (surface && descriptor_pool && rect.width && rect.height) {
         mantra::CopyPushConstants constants;
         constants.sample_mask = 1;  // depth: sample 0, no averaging
         // The host stores 20e4 depth halved (its range is [0, 2)).
@@ -1695,8 +1801,9 @@ bool NativeCommandProcessor::Resolve() {
                                    surface->image.height, rect, constants,
                                    surface->image.rscale, rt->image.rscale)) {
           ++draw_stats_.depth_copies;
+          finish(*surface);
           surface->write_count = ++resolve_serial_;  // unique: surfaces get recreated
-          surface->last_write_frame = frame;
+          surface->last_write_frame = submission_current_;
           texture_cache_.NoteResolve(dest_address, info.copy_dest_extent_length);
           if (TracingThisFrame() && CapturingPasses()) {
             // Also writes the raw floats (.f32) for offline shadow checks.
@@ -1707,6 +1814,8 @@ bool NativeCommandProcessor::Resolve() {
                                      info.depth_original_base, pitch_px));
             cmd = BeginNonDrawCommands();
           }
+        } else if (!surface->initialized) {
+          resolved_surfaces_.PrepareWrite(cmd, *surface);
         }
         if (FirstRoute((uint64_t(info.depth_original_base) << 40) ^ (uint64_t(pitch_px) << 26) ^
                        dest_address ^ (uint64_t(3) << 62)))
@@ -1756,17 +1865,6 @@ bool NativeCommandProcessor::Resolve() {
                                                                          rect.x, rt->image.width));
       rect.height = std::min<uint32_t>(
           rect.height, rt->image.height - std::min<uint32_t>(rect.y, rt->image.height));
-      mantra::ResolvedSurface* surface = resolved_surfaces_.Get(
-          dest_address, std::max<uint32_t>(dest_pitch.copy_dest_pitch, rect.x + rect.width),
-          std::max<uint32_t>(dest_pitch.copy_dest_height, rect.y + rect.height), dest_format,
-          frame, false,
-          // At the source's scale: a native-scale target (lookup tables, the
-          // presentation target) texel for texel, a scaled one without the
-          // cost of upscaling it. Not the render scale for a native one: above
-          // 100% the 16x16x16 color grading LUT (a pitch-80 target) was
-          // resampled to 17 or 23 texels, its slices misaligned, and bright
-          // colors graded black or green.
-          rt->image.rscale);
       // The target the game presents from keeps the guest resolution (sharp
       // HUD); everything drawn before it may be scaled.
       if (last_frontbuffer_.address &&
@@ -1782,8 +1880,21 @@ bool NativeCommandProcessor::Resolve() {
       }
       VkDescriptorPool descriptor_pool = ReserveDescriptorSet();
       cmd = BeginNonDrawCommands();  // may have been submitted to free descriptors
-      if (surface && cmd) resolved_surfaces_.PrepareWrite(cmd, *surface);
-      if (surface && descriptor_pool && cmd && rect.width && rect.height) {
+      if (!cmd) return false;
+      rt->last_used_frame = submission_current_;
+      mantra::ResolvedSurface* surface = resolved_surfaces_.Get(
+          dest_address, std::max<uint32_t>(dest_pitch.copy_dest_pitch, rect.x + rect.width),
+          std::max<uint32_t>(dest_pitch.copy_dest_height, rect.y + rect.height), dest_format,
+          submission_current_, false,
+          // At the source's scale: a native-scale target (lookup tables, the
+          // presentation target) texel for texel, a scaled one without the
+          // cost of upscaling it. Not the render scale for a native one: above
+          // 100% the 16x16x16 color grading LUT (a pitch-80 target) was
+          // resampled to 17 or 23 texels, its slices misaligned, and bright
+          // colors graded black or green.
+          rt->image.rscale);
+      if (surface) prepare(*surface, descriptor_pool);
+      if (surface && descriptor_pool && rect.width && rect.height) {
         mantra::CopyPushConstants constants;
         const uint32_t sample_count = 1u << uint32_t(msaa);
         static constexpr uint32_t kSampleMasks[] = {0x1, 0x2, 0x4, 0x8, 0x3, 0xC, 0xF, 0xF};
@@ -1823,8 +1934,9 @@ bool NativeCommandProcessor::Resolve() {
                                    surface->image.height, rect, constants, surface->image.rscale,
                                    rt->image.rscale, /*linear=*/true)) {
           ++draw_stats_.color_copies;
+          finish(*surface);
           surface->write_count = ++resolve_serial_;  // unique: surfaces get recreated
-          surface->last_write_frame = frame;
+          surface->last_write_frame = submission_current_;
           texture_cache_.NoteResolve(dest_address, info.copy_dest_extent_length);
           MaybeTraceOnResolve(dest_address, rect.width, rect.height);
           if (TracingThisFrame() && CapturingPasses()) {
@@ -1834,6 +1946,8 @@ bool NativeCommandProcessor::Resolve() {
                                      dest_address, uint32_t(dest_format)));
             cmd = BeginNonDrawCommands();
           }
+        } else if (!surface->initialized) {
+          resolved_surfaces_.PrepareWrite(cmd, *surface);
         }
         if (FirstRoute((uint64_t(info.color_original_base) << 40) ^ (uint64_t(pitch_px) << 26) ^
                        (uint64_t(color_info.color_format) << 22) ^ dest_address ^
@@ -1854,17 +1968,18 @@ bool NativeCommandProcessor::Resolve() {
   }
   if (info.IsClearingColor()) {
     if (mantra::RenderTarget* rt = GetColorTarget(
-            cmd, info.color_original_base, pitch_px, msaa, color_info.color_format, frame)) {
+            cmd, info.color_original_base, pitch_px, msaa, color_info.color_format,
+            submission_current_, &clear_rect)) {
       render_targets_.ClearColor(cmd, *rt, color_info.color_format, clear_rect,
                                  uint64_t(info.rb_color_clear) |
-                                     (uint64_t(info.rb_color_clear_lo) << 32));
+                                     (uint64_t(info.rb_color_clear_lo) << 32), /*defer=*/true);
       ++draw_stats_.color_clears;
     }
   }
   if (info.IsClearingDepth()) {
     const auto depth_info = regs.Get<reg::RB_DEPTH_INFO>();
     if (mantra::RenderTarget* rt =
-            render_targets_.GetDepth(cmd, info.depth_original_base, pitch_px, msaa, frame)) {
+            render_targets_.GetDepth(cmd, info.depth_original_base, pitch_px, msaa, submission_current_)) {
       render_targets_.ClearDepth(cmd, *rt, depth_info.depth_format, clear_rect,
                                  info.rb_depth_clear);
       if (mantra::RenderTarget* twin = render_targets_.DepthTwin(*rt)) {
@@ -2176,7 +2291,11 @@ void NativeCommandProcessor::TraceDraw(xenos::PrimitiveType prim_type, uint32_t 
 
 void NativeCommandProcessor::IssueSwap(uint32_t frontbuffer_ptr, uint32_t frontbuffer_width,
                                        uint32_t frontbuffer_height) {
-  EndFrameTiming();
+  // Include this swap's submission and presentation in the frame it ends.
+  struct FinishFrame {
+    NativeCommandProcessor* self;
+    ~FinishFrame() { self->EndFrameTiming(); }
+  } finish{this};
   ScopedNs swap_timer{frame_timing_.swap_ns};
   ++swap_stats_.swaps;
   if (swap_stats_.swaps == kGuardStableSwaps) {
@@ -2531,7 +2650,7 @@ bool NativeCommandProcessor::PresentResolvedSurface(mantra::ResolvedSurface& sur
                        surface.image.host_height);
     }
   }
-  return presenter->RefreshGuestOutput(
+  return RefreshOutput(presenter, gpu_profiler_.mode ? &frame_timing_.handoff_ns : nullptr,
       output_width, output_height, display_width, display_height,
       [&](ui::Presenter::GuestOutputRefreshContext& context) -> bool {
         auto& vk_context =
@@ -2969,7 +3088,7 @@ bool NativeCommandProcessor::PresentFromGuestMemory(const uint8_t* src, uint32_t
   const uint32_t display_height = std::max(uint32_t(1), uint32_t(video_mode.display_height));
 
   ui::Presenter* presenter = graphics_system_->presenter();
-  return presenter->RefreshGuestOutput(
+  return RefreshOutput(presenter, gpu_profiler_.mode ? &frame_timing_.handoff_ns : nullptr,
       width, height, display_width, display_height,
       [&](ui::Presenter::GuestOutputRefreshContext& context) -> bool {
         auto& vk_context =
@@ -3002,6 +3121,19 @@ bool NativeCommandProcessor::PresentFromGuestMemory(const uint8_t* src, uint32_t
       });
 }
 
+void NativeCommandProcessor::SlowFrame::Log() const {
+  const double gpu = double(gpu_ns) / 1e6, upload = double(upload_ns) / 1e6;
+  const double longest = std::max({fence, texture, allocate, pipeline, game, present, upload});
+  const char* cause = longest < 2.0 ? "draws" : longest == fence ? "GPU wait" :
+                      longest == upload || longest == texture ? "texture copy" :
+                      longest == allocate ? "allocation" : longest == pipeline ? "pipeline" :
+                      longest == game ? "game wait?" : "swap";
+  MANTRA_INFO("slow #{} {:.1f} ms {} | GPU {:.1f} wait {:.1f} upload {:.1f} HD {:.2f} MB "
+              "tex {:.1f} alloc {:.1f} pipe {:.1f} game? {:.1f} swap {:.1f}",
+              swap, total, cause, gpu, fence, upload, copied_mb, texture, allocate, pipeline,
+              game, present);
+}
+
 void NativeCommandProcessor::EndFrameTiming() {
   FrameTiming& t = frame_timing_;
   const auto now = std::chrono::steady_clock::now();
@@ -3032,6 +3164,27 @@ void NativeCommandProcessor::EndFrameTiming() {
     t.copy_ms += ms(t.copy_ns);
     t.swap_ms += ms(t.swap_ns);
     for (int p = 0; p < 7; ++p) t.phase_ms[p] += ms(t.phase_ns[p]);
+    // Pass profiling is enabled by the developer build. Never wait for a query.
+    if (gpu_profiler_.mode && total > 20.0) {
+      auto slow = std::make_shared<SlowFrame>();
+      slow->swap = swap_stats_.swaps;
+      slow->total = total;
+      slow->gpu_ns = t.gpu_ns;
+      slow->upload_ns = t.upload_ns;
+      slow->fence = ms(t.fence_ns);
+      slow->allocate = ms(tcs.allocate_ns - t.allocate_ns);
+      slow->texture = std::max(0.0, ms(texture_ns[0] - t.texture_ns[0]) - slow->allocate -
+                                       ms(texture_ns[5] - t.texture_ns[5]));
+      slow->copied_mb = (tcs.replacement_copy_bytes - t.replacement_bytes) / 1048576.0;
+      slow->pipeline = ms(t.phase_ns[4]);
+      slow->present = ms(t.swap_ns);
+      // Time outside renderer work is an estimate: the thread may be descheduled.
+      slow->game = std::max(0.0, total - std::max(busy + slow->fence, ms(t.draw_ns + t.swap_ns)));
+      for (FrameSlot& slot : frame_slots_) {
+        if (slot.pending && slot.submission >= t.first_submission) slot.slow = slow;
+      }
+      if (slow.use_count() == 1) slow->Log();
+    }
     // A hitch: log what this frame did (traced/captured frames are slow anyway).
     // "other": time outside draws/resolves/swap; "gpu thread busy" is the GPU
     // thread's CPU time over the whole frame, so other minus the busy part not
@@ -3062,6 +3215,10 @@ void NativeCommandProcessor::EndFrameTiming() {
                   ThreadProfileEveryFrame() ? threads.Busiest(g_frame_threads, total, 5) : "");
     }
   }
+  t.first_submission = submission_current_;
+  t.gpu_ns = t.upload_ns = 0;
+  t.allocate_ns = tcs.allocate_ns;
+  t.replacement_bytes = tcs.replacement_copy_bytes;
   t.last_swap = now;
   t.fence_ns = t.draw_ns = t.copy_ns = t.swap_ns = 0;
   std::fill(std::begin(t.phase_ns), std::end(t.phase_ns), uint64_t(0));
@@ -3127,6 +3284,14 @@ void NativeCommandProcessor::ReportSwapStats() {
     }
     g_window_threads = threads;
     g_window_threads_time = now;
+    if (gpu_profiler_.mode) {
+      MANTRA_INFO("renderer: {:.1f} fps, {:.1f} ms/frame, CPU {:.1f}, fence {:.1f}, "
+                  "draws {:.1f}, swap {:.1f} (presenter {:.2f}), outside {:.1f}, max {:.1f}",
+                  swaps_per_second, t.total_ms / n, t.busy_ms / n, t.fence_ms / n,
+                  t.draw_ms / n, t.swap_ms / n, double(t.handoff_ns) / 1e6 / n,
+                  (t.total_ms - t.draw_ms - t.swap_ms) / n, t.max_ms);
+      t.handoff_ns = 0;
+    }
     ReportGpuProfile(double(t.frames));
     draw_pipelines_.SaveCacheIfChanged();
     t.frames = t.over_50 = t.over_100 = 0;
@@ -3516,9 +3681,14 @@ void NativeCommandProcessor::ReportMissingShaders(bool final_report) {
   const uint64_t drawn = guest_draw_stats_.drawn - missing_report_drawn_;
   missing_report_skipped_ = constant_stats_.no_translation;
   missing_report_drawn_ = guest_draw_stats_.drawn;
+  for (const auto& [shaders, count] : missing_draws_) {
+    MANTRA_INFO("skipped draws: {} missing VS {:016X} PS {:016X}", count, shaders.first,
+                shaders.second);
+  }
+  missing_draws_.clear();
   if (!skipped) return;
   MANTRA_WARN("shader cache: {} of {} draws ({:.1f}%) in the last minute skipped for missing "
-              "shaders; {} shaders missing ({})",
+              "shaders; {} programs without modules ({})",
               skipped, skipped + drawn, 100.0 * double(skipped) / double(skipped + drawn),
               ShadersWithoutTranslation(),
               shader_cache_.loaded() ? "the launcher adds them: Game data > Shader cache"

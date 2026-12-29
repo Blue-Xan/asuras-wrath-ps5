@@ -463,7 +463,7 @@ void NativeCommandProcessor::PrepareTextures(const MantraShader* vs, const Mantr
       for (uint32_t d = 0; d < 3; ++d) out.views[d][slot] = shader_interface_.NullTextureView(d);
       continue;
     }
-    mantra::TextureCache::Binding binding = texture_cache_.Get(fetch, *this);
+    mantra::TextureCache::Binding binding = texture_cache_.Get(fetch, *this, trace_current_draw_);
     if (upscale && binding.image && binding.view && binding.rscale.Below() &&
         !binding.exp_bias) {
       mantra::UpscalePass::Source source;
@@ -604,7 +604,8 @@ void NativeCommandProcessor::FreeOversizedStaging(bool all) {
 
 VkCommandBuffer NativeCommandProcessor::BeginTransferCommands() { return BeginNonDrawCommands(); }
 
-VkCommandBuffer NativeCommandProcessor::BeginUploadCommands() {
+VkCommandBuffer NativeCommandProcessor::BeginUploadCommands(bool wait) {
+  if (!wait && !recording_ && CurrentSlot().pending) return VK_NULL_HANDLE;
   if (!BeginCommands()) return VK_NULL_HANDLE;
   FrameSlot& slot = CurrentSlot();
   if (!slot.upload_buffer) return VK_NULL_HANDLE;
@@ -617,6 +618,12 @@ VkCommandBuffer NativeCommandProcessor::BeginUploadCommands() {
       return VK_NULL_HANDLE;
     }
     slot.upload_recording = true;
+    if (gpu_profiler_.mode) {
+      const VkQueryPool pool = gpu_profiler_.pools[submission_current_ % kFrameSlots];
+      vulkan_device_->functions().vkCmdResetQueryPool(slot.upload_buffer, pool, kGpuQueriesPerSlot, 2);
+      gpu_profiler_.write_timestamp(slot.upload_buffer, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, pool,
+                                    kGpuQueriesPerSlot);
+    }
   }
   return slot.upload_buffer;
 }
@@ -960,10 +967,17 @@ bool NativeCommandProcessor::BeginDrawRendering(VkCommandBuffer cmd, uint32_t co
     auto take = [&](mantra::RenderTarget& rt, mantra::PassAttachment& attachment,
                     uint32_t index) {
       taken.clear();
+      const uint64_t before = render_targets_.flushed_clears();
       render_targets_.FlushClearsOutside(cmd, rt, pass.area);
+      bool flushed = before != render_targets_.flushed_clears();
       if (!render_targets_.TakeClearsForPass(rt, attachment.view, pass.area, attachment, taken)) {
         render_targets_.FlushClears(cmd, rt);
-        return;
+        flushed = true;
+      }
+      if (flushed) {
+        // The clear just used its own pass. Order it before this attachment.
+        mantra::TransitionImage(vulkan_device_, cmd, rt.image, rt.image.layout, rt.image.stage,
+                                rt.image.access);
       }
       for (const auto& c : taken) in_pass_clears.push_back({index, c});
     };
@@ -1776,6 +1790,17 @@ NativeCommandProcessor::DrawResult NativeCommandProcessor::DrawGuest(
     const bool writes = (*register_file_)[XE_GPU_REG_RB_COLOR_MASK] != 0 ||
                         (depth.z_enable && depth.z_write_enable) || depth.stencil_enable;
     ++(writes ? constant_stats_.no_translation : constant_stats_.no_translation_silent);
+    if (writes && gpu_profiler_.mode) {
+      const uint64_t v = vs && !vs->module ? vs->ucode_data_hash() : 0;
+      const uint64_t p = ps && !ps->module ? ps->ucode_data_hash() : 0;
+      if (!missing_draws_[{v, p}]++) {
+        MANTRA_INFO("skipped draw: missing VS {:016X} PS {:016X}, mode {} prim {} n {} "
+                    "color {:X} depth {:08X} swap {}", v, p,
+                    uint32_t(register_file_->Get<reg::RB_MODECONTROL>().edram_mode),
+                    uint32_t(prim_type), index_count, (*register_file_)[XE_GPU_REG_RB_COLOR_MASK],
+                    (*register_file_)[XE_GPU_REG_RB_DEPTHCONTROL], swap_stats_.swaps);
+      }
+    }
     return DrawResult::kSkipped;
   }
   if (!index_count) {
@@ -1933,7 +1958,12 @@ NativeCommandProcessor::DrawResult NativeCommandProcessor::DrawGuest(
     ++guest_draw_stats_.skipped_viewport;
     return DrawResult::kSkipped;
   }
-  // Textures first: loading them may record transfers and submit.
+  // Open the draw's slot before checking for ready uploads, even on the
+  // first draw. Texture loading may submit, so check again before geometry.
+  if (!BeginCommands()) {
+    draw_fail_reason_ = "commands";
+    return DrawResult::kFailed;
+  }
   TextureBindings textures;
   const mantra::Scale draw_rscale = DrawScaleUnits(color_mask);
   {

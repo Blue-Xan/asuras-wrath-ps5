@@ -18,6 +18,7 @@ class File {
 
   static File OpenForReading(const std::filesystem::path& path);
   static File Create(const std::filesystem::path& path);
+  static File OpenForAppending(const std::filesystem::path& path);
 
   bool is_open() const { return descriptor_ >= 0; }
   bool ReadAt(uint64_t offset, void* data, size_t size) const;

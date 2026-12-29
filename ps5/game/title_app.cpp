@@ -33,6 +33,11 @@
 
 #ifdef ASURA_DEVELOPER_BUILD
 #include "developer_tools.h"
+#include "game/game_state.h"
+#include "mantra_renderer/texture_replacement_file.h"
+
+#include <algorithm>
+#include <mutex>
 #endif
 
 extern "C" {
@@ -46,6 +51,41 @@ namespace asura {
 namespace {
 
 constexpr const char* kDataFolder = "/data/asura";
+
+#ifdef ASURA_DEVELOPER_BUILD
+std::mutex texture_mutex;
+game::GameState texture_scene;
+mantra::TextureFrame peak;
+bool tracking = false, finished = false;
+
+void LogTextureScene() {
+  if (!tracking) return;
+  constexpr double mib = 1048576.0;
+  title_log::Line("Texture peaks place %d stage %d: need %.1f MiB, given %.1f MiB, "
+                  "denied %.1f MiB, reduced %u pictures, guest %.1f MiB, staging %.1f MiB",
+                  int(texture_scene.place), texture_scene.stage, peak.need / mib,
+                  peak.given / mib, peak.denied / mib, peak.reduced, peak.guest / mib,
+                  peak.staging / mib);
+  peak = {};
+}
+
+void RecordTextureFrame(const mantra::TextureFrame& frame) {
+  const auto scene = game::CurrentGameState();
+  std::lock_guard lock(texture_mutex);
+  if (finished) return;
+  if (!tracking || scene.changes != texture_scene.changes) {
+    LogTextureScene();
+    texture_scene = scene;
+    tracking = true;
+  }
+  peak.need = std::max(peak.need, frame.need);
+  peak.given = std::max(peak.given, frame.given);
+  peak.denied = std::max(peak.denied, frame.denied);
+  peak.reduced = std::max(peak.reduced, frame.reduced);
+  peak.guest = std::max(peak.guest, frame.guest);
+  peak.staging = std::max(peak.staging, frame.staging);
+}
+#endif
 
 GameFolders Folders() {
   const std::filesystem::path root = kDataFolder;
@@ -124,6 +164,13 @@ void TitleApp::Run() {
     LeaveTitle("closed from the start screen");
   WaitForSaves(runtime_->kernel_state());
   game::StopFrameRateHook();
+#ifdef ASURA_DEVELOPER_BUILD
+  {
+    std::lock_guard lock(texture_mutex);
+    finished = true;
+    LogTextureScene();
+  }
+#endif
   LeaveTitle("the game ended");
 }
 
@@ -175,6 +222,7 @@ void TitleApp::OpenStartMenu() {
 void TitleApp::StartGame() {
   GameSettings settings = settings_.Current();
 #ifdef ASURA_DEVELOPER_BUILD
+  mantra::SetTextureReporter(&RecordTextureFrame);
   if (developer::Flag("ASURA_ORIGINAL_SETTINGS"))
     settings = GameSettings{};
 #endif

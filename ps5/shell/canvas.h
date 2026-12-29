@@ -30,13 +30,16 @@ class Canvas {
   void BeginFrame(ImDrawList* list, float dt);
   void AddPicture(const std::string& name, const Pixels& pixels);
 
-  bool HasPicture(const std::string& name) const { return pictures_.contains(name); }
+  bool HasPicture(const std::string& name) const { return Find(name) != nullptr; }
   float PictureAspect(const std::string& name) const;
   void Image(const std::string& name, ImVec2 position, ImVec2 size, float alpha = 1) const;
   void TintedImage(const std::string& name, ImVec2 position, ImVec2 size, ImU32 color) const;
-  void FullScreenImage(const std::string& name, float zoom, float alpha) const;
+  void FullScreenImage(const std::string& name, float alpha) const;
+  void GlassImage(const std::string& name, float width, float alpha) const;
+  void Pane(float width, float tint, float light = 0) const;
+  void DrawComparison(const std::string& name) const;
   void RevealedImage(const std::string& name, ImVec2 position, ImVec2 size, float fraction,
-                     float time) const;
+                     float alpha = 1) const;
 
   void Text(ImFont* font, float size, ImVec2 position, ImU32 color, const std::string& text,
             float wrap = 0) const;
@@ -51,6 +54,8 @@ class Canvas {
  private:
   struct Picture {
     std::unique_ptr<rex::ui::ImmediateTexture> texture;
+    std::unique_ptr<rex::ui::ImmediateTexture> glass;
+    std::unique_ptr<rex::ui::ImmediateTexture> small;
     float seconds_shown = 0;
   };
 

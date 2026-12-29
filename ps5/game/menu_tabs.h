@@ -7,6 +7,7 @@
 
 #include <filesystem>
 #include <functional>
+#include <optional>
 #include <string>
 #include <vector>
 
@@ -18,8 +19,11 @@ struct InstallActions {
   std::function<void(const std::filesystem::path&)> delete_source;
   std::function<bool()> busy;
   std::function<recomp::shell::Item()> app_item;
+  std::function<recomp::shell::Item()> pack_item;
+  std::function<std::optional<recomp::shell::Item>()> remove_item;
 };
 
+std::vector<recomp::shell::Setting> GroupSettings(std::vector<recomp::shell::Setting> entries);
 std::vector<recomp::shell::Tab> MakeMenuTabs(GameLibrary& library, SettingsStore& settings,
                                              InstallActions install);
 std::string ClockText();

@@ -29,6 +29,8 @@
 #include <rex/graphics/xenos.h>
 #include <rex/ui/vulkan/api.h>
 
+#include "texture_replacement_file.h"
+#include "texture_replacements.h"
 #include "vk_image.h"
 #include "worker_pool.h"
 
@@ -54,7 +56,7 @@ class TextureCache {
     virtual VkCommandBuffer BeginTransferCommands() = 0;
     // A command buffer that runs before the current one's commands in the
     // same submission (doesn't end a render pass); null: not available.
-    virtual VkCommandBuffer BeginUploadCommands() = 0;
+    virtual VkCommandBuffer BeginUploadCommands(bool wait = true) = 0;
     virtual uint64_t CurrentSubmission() const = 0;
 
    protected:
@@ -101,6 +103,8 @@ class TextureCache {
     // Time spent in loads from guest memory (whole load, and its steps).
     uint64_t load_ns = 0, watch_ns = 0, hash_ns = 0, swap_ns = 0, untile_ns = 0;
     uint64_t staging_wait_ns = 0;  // allocating staging (may wait for the GPU)
+    uint64_t replaced = 0;  // enlarged copies put in place (texture_replacements)
+    uint64_t replacement_copy_bytes = 0, allocate_ns = 0;
   };
 
   bool Initialize(const rex::ui::vulkan::VulkanDevice* device, BufferCache* watcher,
@@ -108,7 +112,7 @@ class TextureCache {
   void Shutdown();
 
   // The view and sampler for a texture fetch constant, loading it if needed.
-  Binding Get(const rex::graphics::xenos::xe_gpu_texture_fetch_t& fetch, Host& host);
+  Binding Get(const rex::graphics::xenos::xe_gpu_texture_fetch_t& fetch, Host& host, bool trace);
 
   // A resolve wrote `address` on the GPU: textures there use the resolved
   // surface until the CPU writes the memory.
@@ -171,6 +175,18 @@ class TextureCache {
     // reloads it.
     bool swap_candidate = false;
     uint32_t swap_generation = 0;
+    // texture_replacements: the enlarged copy of the guest data loaded has
+    // been found (its size), is loading, or is `image` (then BC7 at `rscale`;
+    // `format` is the guest's again once the image is retired).
+    uint32_t replacement_bytes = 0, reduced_bytes = 0;
+    bool reduced() const { return replaced && levels < faces[0]->levels; }
+    uint64_t replacement_frame = 0;  // last swap using this picture
+    uint64_t retry_frame = 0;        // after a failed GPU allocation
+    uint64_t replacement_hash = 0;  // first resident level, first face
+    TextureReplacements::Faces faces = {};
+    std::shared_ptr<TextureReplacements::Request> replacement;
+    bool replaced = false;
+    VkFormat guest_format = VK_FORMAT_UNDEFINED;
     // Data the CPU rewrites every frame (video frames) is not page-watched:
     // each write would fault, and the SDK's fault path is slow. Such a texture
     // is hashed once per submission instead, and watched again after it stays
@@ -212,6 +228,18 @@ class TextureCache {
   // copied into the texture's image.
   bool CopyFromResolved(Texture& texture, const rex::graphics::xenos::xe_gpu_texture_fetch_t& fetch,
                         uint32_t address, Host& host, ResolvedSurface*& direct);
+  // texture_replacements: notes whether there is one for what LoadFromMemory
+  // just loaded; then, at later binds, starts loading it when there is room,
+  // and puts it in place of the image once it is loaded.
+  void FindReplacement(Texture& texture, const rex::graphics::xenos::xe_gpu_texture_fetch_t& fetch,
+                       uint32_t mip_min, const uint8_t* blocks, uint32_t face_bytes,
+                       const uint8_t* stored, uint32_t stored_bytes);
+  void StartReplacement(Texture& texture, bool reduce);
+  void CancelUpload(Texture& texture);
+  void UpdateReplacement(Texture& texture, Host& host);
+  void DropReplacement(Texture& texture);
+  // Makes room: frees replacements that are not on screen any more.
+  void TrimReplacements(uint64_t completed);
   VkImageView GetView(Texture& texture, uint32_t swizzle);
   VkImageView GetSurfaceView(ResolvedSurface& surface, const Texture& texture, uint32_t swizzle);
   VkImageViewCreateInfo ViewInfo(const Texture& texture, VkImage image, uint32_t swizzle) const;
@@ -257,7 +285,29 @@ class TextureCache {
   uint64_t next_memory_check_ = 0;  // submission of the next system memory check
   bool low_memory_ = false;
   std::vector<RetiredImage> retired_images_;
-  void RetireImage(Texture& texture);
+  // Keep both halves of a cancelled copy alive through its last submission.
+  std::vector<std::shared_ptr<TextureReplacements::Request>> retired_uploads_;
+#if REX_PLATFORM_PS5
+  TextureFrame texture_frame_;
+#endif
+  TextureReplacements replacements_;
+  void UpdateReplacementBudget();
+  uint64_t replacement_budget_ = 0, replacement_frame_ = 1;
+  std::vector<Texture*> wanted_;  // collected while drawing, consumed before guest eviction
+  uint64_t resident_bytes_ = 0, pending_bytes_ = 0;
+  // Staging includes copies in flight. The copy quota resets at swap.
+  // Six complete 4096-square chains need 160 bytes beyond 128 MiB.
+  static constexpr uint64_t kReplacementStagingBytes = (128ull << 20) + (64u << 10);
+  static constexpr uint64_t kReplacementCopyBytes = 16ull << 20;
+  uint64_t staging_bytes_ = 0, replacement_copied_ = 0;
+  uint32_t budget_frames_ = 0;
+  bool profile_replacements_ = false;
+  uint64_t demand_ = 0, peak_demand_ = 0, peak_denied_ = 0, drops_ = 0;
+  uint64_t previous_swap_ = 0, completed_submission_ = 0;
+#if REX_PLATFORM_PS5
+  uint64_t heap_free_ = 0;
+#endif
+  void RetireImage(Texture& texture, uint64_t through = UINT64_MAX);
   std::unordered_map<uint64_t, VkSampler> samplers_;
   std::unordered_map<uint32_t, ResolveRecord> resolves_;
   std::vector<uint8_t> swapped_base_, swapped_mips_;

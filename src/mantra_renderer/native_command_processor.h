@@ -148,7 +148,16 @@ class NativeCommandProcessor : public CommandProcessor,
   // Descriptor sets per slot (one per copy); the frame is submitted early if
   // it runs out.
   static constexpr uint32_t kDescriptorSetsPerSlot = 512;
+  // Slow frames wait for their timestamps on the normal slot reuse path.
+  struct SlowFrame {
+    uint64_t swap = 0, gpu_ns = 0, upload_ns = 0;
+    double total = 0, fence = 0, texture = 0, allocate = 0, pipeline = 0;
+    double game = 0, present = 0, copied_mb = 0;
+    void Log() const;
+  };
   struct FrameSlot {
+    std::shared_ptr<SlowFrame> slow;
+    bool timed_upload = false;
     VkCommandPool command_pool = VK_NULL_HANDLE;
     VkCommandBuffer command_buffer = VK_NULL_HANDLE;
     // Texture uploads that run before command_buffer (same submit), so they
@@ -181,6 +190,7 @@ class NativeCommandProcessor : public CommandProcessor,
   mantra::RenderTarget* GetColorTarget(VkCommandBuffer cmd, uint32_t base_tiles,
                                        uint32_t pitch_px, xenos::MsaaSamples msaa,
                                        xenos::ColorRenderTargetFormat format, uint64_t frame,
+                                       const VkRect2D* overwrite = nullptr,
                                        std::source_location where = std::source_location::current());
   void DestroyFrameResources();
 
@@ -260,8 +270,8 @@ class NativeCommandProcessor : public CommandProcessor,
   // Ends the open dynamic rendering, if any; required before any other
   // command (transfers, barriers, clears, copies).
   const char* fill_reject_ = "";
-  bool FillFitsOpenPass(xenos::EdramMode edram_mode, uint32_t color_mask, bool depth_stencil,
-                        const VkRect2D& rect, mantra::RenderTarget** deferred_depth);
+  bool FillFitsOpenPass(xenos::EdramMode edram_mode, uint32_t color_mask, bool write_depth,
+                        bool write_stencil, const VkRect2D& rect, mantra::RenderTarget** deferred_depth);
   void ClearInOpenPass(mantra::RenderTarget& rt, uint32_t color_index, VkImageAspectFlags aspects,
                        const VkRect2D& rect, const VkClearValue& value);
   void EndRendering(std::source_location where = std::source_location::current());
@@ -309,7 +319,7 @@ class NativeCommandProcessor : public CommandProcessor,
   void FlushOversizedStaging();
   void FreeOversizedStaging(bool all);
   VkCommandBuffer BeginTransferCommands() override;
-  VkCommandBuffer BeginUploadCommands() override;
+  VkCommandBuffer BeginUploadCommands(bool wait) override;
   uint64_t CurrentSubmission() const override { return submission_current_; }
 
   struct ActiveRendering {
@@ -467,6 +477,8 @@ class NativeCommandProcessor : public CommandProcessor,
     std::chrono::steady_clock::time_point last_swap{};
     // This frame.
     uint64_t fence_ns = 0, draw_ns = 0, copy_ns = 0, swap_ns = 0;
+    uint64_t first_submission = 1, gpu_ns = 0, upload_ns = 0;
+    uint64_t allocate_ns = 0, replacement_bytes = 0;
     size_t pipelines = 0;
     uint64_t modules = 0, texture_bytes = 0, buffer_bytes = 0, vertex_bytes = 0, expand_ns = 0;
     uint64_t texture_ns[6] = {};  // load, watch, hash, swap, untile, staging wait (TextureCache::Stats)
@@ -477,6 +489,7 @@ class NativeCommandProcessor : public CommandProcessor,
     uint64_t thread_cpu_ns = 0;  // GPU thread CPU time at the last swap
     // This stats window.
     uint64_t frames = 0, over_50 = 0, over_100 = 0;
+    uint64_t handoff_ns = 0;  // presenter outside the draw callback
     double max_ms = 0, total_ms = 0, fence_ms = 0, draw_ms = 0, copy_ms = 0, swap_ms = 0;
     double busy_ms = 0;  // GPU thread CPU time (the rest of "other" is waiting for the game)
     double phase_ms[7] = {};  // phase_ns summed over the window
@@ -609,6 +622,9 @@ class NativeCommandProcessor : public CommandProcessor,
   void LogShaderCacheState(bool loaded) const;
   void ReportMissingShaders(bool final_report);
   uint32_t ShadersWithoutTranslation() const;
+  // Only programs on skipped draws with writes enabled. Copy, fill and
+  // memory export programs may have no module and still run successfully.
+  std::map<std::pair<uint64_t, uint64_t>, uint64_t> missing_draws_;
   std::chrono::steady_clock::time_point missing_report_time_{};
   uint64_t missing_report_skipped_ = 0;  // constant_stats_.no_translation at the last report
   uint64_t missing_report_drawn_ = 0;    // guest_draw_stats_.drawn at the last report

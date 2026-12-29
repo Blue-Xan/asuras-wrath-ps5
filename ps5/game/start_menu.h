@@ -6,6 +6,7 @@
 #include "game_settings.h"
 #include "install_assistant.h"
 #include "install_client.h"
+#include "textures/texture_packs.h"
 #include "updater.h"
 
 #include <functional>
@@ -41,6 +42,7 @@ class StartMenu {
   InstallClient installer_;
   InstallAssistant assistant_;
   Updater updater_;
+  TexturePacks packs_;
   std::function<void()> quit_;
   std::unique_ptr<GalleryArt> gallery_;
   std::unique_ptr<rex::ui::ImmediateDrawer> immediate_drawer_;

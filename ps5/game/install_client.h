@@ -16,6 +16,8 @@
 
 namespace asura {
 
+inline constexpr char kHelperStopped[] = "The install helper stopped answering. Try again.";
+
 class InstallClient {
  public:
   using StartHelper = std::function<bool()>;
