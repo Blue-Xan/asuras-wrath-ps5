@@ -8,7 +8,9 @@ The Xbox 360 code runs on the PS5 processor with Vulkan graphics. No disc files 
 
 ![A dark scene in Episode 3, captured on a PlayStation 5](.github/images/episode-3-dark.jpg)
 
-**[Download the latest version](https://github.com/Blue-Xan/asuras-wrath-ps5/releases)**
+<a href="https://recompstore.com/game/PPSA43817"><img src=".github/images/recompstore-badge.svg" alt="Get it on RecompStore" height="56"></a>
+
+You can also **[download the latest version](https://github.com/Blue-Xan/asuras-wrath-ps5/releases)** here on GitHub.
 
 ## What you need
 
